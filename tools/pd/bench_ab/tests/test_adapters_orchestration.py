@@ -1,12 +1,75 @@
 import argparse
 import asyncio
 import json
+import sys
 from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
-from common import OFFICIAL_SHA
-from token_server import NativeUnified, RoutedPD
+from common import OFFICIAL_SHA, PROJECT
+from token_server import NativeUnified, RoutedPD, verify_minisgl_source
+
+
+@pytest.mark.parametrize("kind", ["unified", "pd"])
+def test_cli_accepts_namespace_package_before_launching_server(monkeypatch, kind):
+    import minisgl
+    import token_server
+    import uvicorn
+
+    assert minisgl.__file__ is None  # Both checkouts use a real PEP 420 namespace package.
+    calls = []
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "token_server.py",
+            "--kind",
+            kind,
+            "--repo",
+            str(PROJECT),
+            "--source-sha",
+            OFFICIAL_SHA,
+            "--model-path",
+            "/unused/model",
+            "--vocab-size",
+            "100",
+            "--port",
+            "20000",
+        ],
+    )
+    # Stop at the HTTP boundary: never start a scheduler, read weights or initialize CUDA.
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: calls.append(kwargs))
+    token_server.main()
+    assert len(calls) == 1 and calls[0]["port"] == 20000
+
+
+@pytest.mark.parametrize(
+    "filename,locations,valid",
+    [
+        (None, ["expected"], True),
+        (None, ["expected", "expected"], True),
+        (None, ["expected", "other"], True),
+        (None, ["other", "expected"], False),
+        (None, ["other"], False),
+        (None, [], False),
+        ("expected", ["expected"], True),
+        ("other", ["expected"], False),
+    ],
+)
+def test_source_guard_preserves_checkout_priority(
+    monkeypatch, tmp_path, filename, locations, valid
+):
+    roots = {name: tmp_path / name / "python/minisgl" for name in ("expected", "other")}
+    package = SimpleNamespace(
+        __file__=str(roots[filename] / "__init__.py") if filename is not None else None,
+        __path__=[str(roots[name]) for name in locations],
+    )
+    monkeypatch.setitem(sys.modules, "minisgl", package)
+    if valid:
+        verify_minisgl_source(tmp_path / "expected")
+    else:
+        with pytest.raises(RuntimeError, match="Wrong minisgl import"):
+            verify_minisgl_source(tmp_path / "expected")
 
 
 def test_native_message_adapter_keeps_eos_ids_and_aborts_only_its_own_request():

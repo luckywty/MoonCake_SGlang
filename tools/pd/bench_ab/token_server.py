@@ -24,6 +24,21 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.background import BackgroundTask
 
 
+def verify_minisgl_source(repo):
+    """Check regular package origins or the first PEP 420 namespace search path."""
+    import minisgl
+
+    expected = Path(repo).resolve() / "python/minisgl"
+    filename = getattr(minisgl, "__file__", None)
+    if filename is not None:
+        actual = Path(filename).resolve().parent
+    else:
+        locations = list(getattr(minisgl, "__path__", ()))
+        actual = Path(locations[0]).resolve() if locations else None
+    if actual != expected:
+        raise RuntimeError(f"Wrong minisgl import: {actual}; expected {expected}")
+
+
 def hash_ids(ids, manifest):
     from minisgl.disagg.prefix_hash import PrefixHashSpec, prepare_prefix
 
@@ -452,10 +467,7 @@ def main():
     args = parser.parse_args()
     if args.cpus:
         os.sched_setaffinity(0, {int(c) for c in args.cpus.split(",")})
-    import minisgl
-
-    if Path(minisgl.__file__).resolve().parent != Path(args.repo).resolve() / "python/minisgl":
-        raise RuntimeError(f"Wrong minisgl import: {minisgl.__file__}")
+    verify_minisgl_source(args.repo)
     if args.kind == "unified" and args.source_sha != OFFICIAL_SHA:
         raise ValueError("Group A must use the exact pinned official source")
     import uvicorn

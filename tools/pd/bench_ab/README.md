@@ -54,6 +54,7 @@ NUMA 参数是该服务器先前拓扑的示例。`--gpu-numa-nodes` 是对真�
 
 若 `--official-repo` 不存在，使用本地 Git 对象创建固定提交的 detached worktree，仅导出代码，不联网。
 若目录已存在，必须是该准确 SHA 的干净 checkout。每个子进程重设 PYTHONPATH 并核对实际 minisgl 导入路径，避免 editable 安装串组。
+`minisgl` 是 PEP 420 命名空间包，`__file__` 可以为 None；此时核对 `__path__` 的首个搜索目录，不能仅判断目标目录是否在列表中。
 当前项目的 `python/` 若有未提交修改则拒绝执行；本目录的未提交实验脚本可以运行。
 
 Smoke 保留两个 GPU、两个组、两个真实 SHM 预检和 20 条一致性用例，缩短性能负载：
