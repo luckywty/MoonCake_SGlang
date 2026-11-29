@@ -234,7 +234,10 @@ async def collect_gate(url, factory, load, group, path, timeout=300):
         )
         dump_json(path, records)  # Preserve evidence even when a later case fails.
         if not result["ok"]:
-            raise RuntimeError(f"E0 request failed: {job.key}: {result.get('error')}")
+            raise RuntimeError(
+                f"E0 group {group.upper()} request failed: {job.key}: {result.get('error')}; "
+                f"inspect {path}"
+            )
     return records
 
 

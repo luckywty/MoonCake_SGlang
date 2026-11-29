@@ -163,6 +163,7 @@ class NativeUnified:
     async def stream(self, ids, count, rid):
         import torch
         from minisgl.core import SamplingParams
+        from minisgl.env import ENV
         from minisgl.message import AbortBackendMsg, UserMsg
 
         uid, self.uid = self.uid, self.uid + 1
@@ -176,11 +177,21 @@ class NativeUnified:
                     SamplingParams(max_tokens=count, temperature=0, ignore_eos=True),
                 )
             )
-            while True:
-                token, finished = await asyncio.wait_for(output.get(), self.args.timeout)
+            overlap = not bool(ENV.DISABLE_OVERLAP_SCHEDULING)
+            for index in range(count):
+                token, backend_finished = await asyncio.wait_for(output.get(), self.args.timeout)
+                last = index + 1 == count
+                # Upstream advances device_len for N before processing host result N-1.
+                # Its penultimate reply can be finished=True while the final ID is pending.
+                early_overlap = overlap and index + 2 == count
+                if backend_finished and not (last or early_overlap):
+                    raise ValueError(
+                        f"Official scheduler finished after {index + 1}/{count} tokens"
+                    )
+                if last and not backend_finished:
+                    raise ValueError("Official scheduler did not mark the final token finished")
+                finished = last
                 yield int(token)
-                if finished:
-                    break
         finally:
             self.pending.pop(uid, None)
             if not finished and self.process.is_alive():

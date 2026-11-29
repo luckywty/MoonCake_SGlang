@@ -22,6 +22,8 @@ cluster_config、SHM/历史池/路由/组批文档和两个真实预检脚本。
 
 - A 调用官方 `parse_args()` 和原始 `_run_scheduler()`；通过官方 `UserMsg` / `DetokenizeMsg` ZMQ 接口提交与接收原始 IDs。
   不替换前向、调度、分页或 Radix 逻辑，也不经过文本解码再分词。原生文本 HTTP 前端不进入本实验。
+  固定官方版本的 overlap 可能在倒数第二条结果就设置 `finished=True`，此时最后一个真实 ID 仍在队列中。
+  适配层保持原始 `max_tokens=N`，收齐 N 个实际 ID 后结束；不增加生成预算、不补造 token，缺失结果仍报错。
 - B 由原始 Launcher 以 `--no-gateway` 启动两个 Worker；实验前端调用真实 `RoutedPDClient`。
   原始 IDs 的 SHA-256 哈希在 spawned `ProcessPoolExecutor(max_workers=2)` 完成，可用 `--hash-workers 3/4` 覆盖。
   CPU/内存亲和在初始化前设置，CPU 节点与 GPU NUMA 身份分别处理。
@@ -167,6 +169,7 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python:tools/pd/bench_ab \
 Mock 测试覆盖代理增量转发、断连/异常释放、HTTP chunked/SSE 跨块解析、真实 ID/EOS 处理、
 哈希取消后容量保护、固定前缀/精确长度、Poisson 计划、失败分母、窗口指标、分类报告、
 生产 CLI 参数存在性、预算换算、受保护 SHM 清理和 E0 门禁先于性能采样。
+另直接执行固定官方提交的 Req、overlap/normal 循环和完成判定逻辑，用 CPU tensor＋模拟前向检查 1/2/8/16/128/512 输出，验证提前完成标记不会少读最后一个 ID。
 测试不加载权重、不初始化 CUDA、不运行真实 GPU 验收。
 
 CPU-only `--dry-run` 只读取现有模型 config 和权重文件 stat，生成启动计划；不创建 worktree、进程或共享段。
