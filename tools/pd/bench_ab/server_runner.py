@@ -418,7 +418,7 @@ def process_table():
     return result
 
 
-def check_ports(config, group):
+def benchmark_ports(config, group):
     ports = [config.port]
     if group == "a":
         ports += [config.official_port + i * 10 + offset for i in range(2) for offset in (0, 1)]
@@ -430,12 +430,74 @@ def check_ports(config, group):
         ]
     if len(set(ports)) != len(ports) or any(not 0 < p < 65536 for p in ports):
         raise ValueError(f"Overlapping or invalid benchmark ports: {ports}")
+    return ports
+
+
+def port_diagnostics(port, *, proc_root=Path("/proc")):
+    """Read TCP states and visible owners without requiring ss/netstat."""
+    records, errors = [], []
+    names = {"01": "ESTABLISHED", "06": "TIME_WAIT", "08": "CLOSE_WAIT", "0A": "LISTEN"}
+    for family in ("tcp", "tcp6"):
+        try:
+            for line in (proc_root / "net" / family).read_text().splitlines()[1:]:
+                fields = line.split()
+                if len(fields) >= 10 and int(fields[1].rsplit(":", 1)[1], 16) == port:
+                    records.append(
+                        {
+                            "family": family,
+                            "local_hex": fields[1],
+                            "state": names.get(fields[3], fields[3]),
+                            "inode": fields[9],
+                            "pids": [],
+                        }
+                    )
+        except (OSError, ValueError, IndexError) as exc:
+            errors.append(f"{family}: {exc}")
+    owners = {r["inode"]: set() for r in records if r["inode"] != "0"}
+    if owners:
+        try:
+            tasks = list(proc_root.iterdir())
+        except OSError as exc:
+            errors.append(f"owners: {exc}")
+            tasks = []
+        for task in tasks:
+            if not task.name.isdecimal():
+                continue
+            try:
+                for fd in (task / "fd").iterdir():
+                    try:
+                        target = str(fd.readlink())
+                    except OSError:
+                        continue
+                    if target.startswith("socket:[") and target.endswith("]"):
+                        inode = target[8:-1]
+                        if inode in owners:
+                            owners[inode].add(int(task.name))
+            except OSError:
+                continue  # Exited processes and invisible fd tables have no provable owner.
+    for record in records:
+        record["pids"] = sorted(owners.get(record["inode"], ()))
+    return {"sockets": records, "errors": errors}
+
+
+def check_ports(config, group):
     listeners = []
     try:
-        for port in ports:
+        for port in benchmark_ports(config, group):
             listener = socket.socket()
             listeners.append(listener)
-            listener.bind(("127.0.0.1", port))
+            # Match the reusable HTTP listeners: closed connections in TIME_WAIT
+            # must not block a group switch. Do not enable SO_REUSEPORT.
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                listener.bind(("127.0.0.1", port))
+                listener.listen(1)  # Still reject live listeners, including wildcard binds.
+            except OSError as exc:
+                raise OSError(
+                    exc.errno,
+                    f"Group {group.upper()} port check failed at 127.0.0.1:{port}: "
+                    f"{exc.strerror}; TCP snapshot: {port_diagnostics(port)}",
+                ) from exc
     finally:
         for listener in listeners:
             listener.close()
