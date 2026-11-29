@@ -137,6 +137,8 @@ def main_registered_budget(config):
 
         from .shared_dram_pool import SharedDramManifest
 
+        if not getattr(config, "pd_shared_dram_manifest", None):
+            raise ValueError("shared_shm requires --pd-shared-dram-manifest from the launcher")
         manifest = SharedDramManifest.from_json(Path(config.pd_shared_dram_manifest).read_text())
         budget -= manifest.registered_bytes
     return budget
@@ -212,6 +214,8 @@ def validate_shared_history(config, *, manifest=None, check_worker=True, check_s
     if config.pd_transfer_backend == "shm_dram":
         from .shm_relay_pool import RelayManifest
 
+        if not getattr(config, "pd_shm_manifest", None):
+            raise ValueError("shm_dram requires --pd-shm-manifest from the launcher")
         relay = RelayManifest.from_json(Path(config.pd_shm_manifest).read_text())
         if manifest.name == relay.name:
             raise ValueError("shared history and P/D relay must use distinct segments")

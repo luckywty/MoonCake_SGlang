@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import json
+import logging
 import math
 import os
 import shutil
@@ -20,6 +21,8 @@ from uuid import uuid4
 
 from .cluster_config import add_routing_args, local_plan, remote_addresses, validate_cluster_ports
 from .routing_policy import policy_cli_args, policy_config
+
+logger = logging.getLogger(__name__)
 
 CLUSTER_FLAGS = {
     "--num-prefill-workers",
@@ -95,6 +98,18 @@ def visible_gpus():
     if len(devices) != count:
         raise ValueError("CUDA_VISIBLE_DEVICES does not match the accessible GPU inventory")
     return devices
+
+
+def _remove_history_manifest(path):
+    path = Path(path)
+    path.unlink(missing_ok=True)
+    try:
+        path.parent.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        # Do not recursively delete unexpected files or an unclosed socket.
+        logger.warning("shared history cleanup retained directory %s: %s", path.parent, exc)
 
 
 def prepare_shared_history(args, specs, config):
@@ -380,24 +395,34 @@ class ClusterSupervisor:
                 except ProcessLookupError:
                     pass
                 child.wait()
-        if self.relay is not None:
-            self.relay.close()  # All processes have exited, including uncertain DMA owners.
-            self.relay = None
-        if self.history_server is not None:
-            self.history_server.close()
-            self.history_server = None
-        if self.history_pool is not None:
-            self.history_pool.close()
-            self.history_pool = None
-        atexit.unregister(self.close)
+        errors = []
+        for attr in ("relay", "history_server", "history_pool"):
+            resource = getattr(self, attr)
+            if resource is None:
+                continue
+            if attr == "history_pool" and self.history_server is not None:
+                continue  # Its directory may still access these mappings after a failed close.
+            try:
+                resource.close()  # Every child has exited, including uncertain DMA owners.
+            except BaseException as exc:
+                errors.append(exc)
+            else:
+                setattr(self, attr, None)
         path = getattr(self.args, "shm_manifest_path", None)
         if path:
-            Path(path).unlink(missing_ok=True)
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError as exc:
+                errors.append(exc)
         history_path = getattr(self.args, "shared_history_manifest_path", None)
         if history_path:
-            Path(history_path).unlink(missing_ok=True)
-            if Path(history_path).parent.exists():
-                Path(history_path).parent.rmdir()
+            try:
+                _remove_history_manifest(history_path)
+            except OSError as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+        atexit.unregister(self.close)
 
 
 def main(argv=None):
@@ -570,8 +595,7 @@ def main(argv=None):
         if getattr(args, "shm_manifest_path", None):
             Path(args.shm_manifest_path).unlink(missing_ok=True)
         if getattr(args, "shared_history_manifest_path", None):
-            Path(args.shared_history_manifest_path).unlink(missing_ok=True)
-            Path(args.shared_history_manifest_path).parent.rmdir()
+            _remove_history_manifest(args.shared_history_manifest_path)
         p.error(str(exc))
     supervisor = ClusterSupervisor(args, specs, prefill, decode, worker_args)
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}

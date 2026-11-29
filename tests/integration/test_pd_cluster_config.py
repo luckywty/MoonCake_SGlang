@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 from contextlib import nullcontext
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,6 +21,75 @@ def arguments(*extra):
     args, rest = launcher.parser().parse_known_args(["--model", "/models/tiny", *extra])
     assert not rest
     return args
+
+
+def test_launcher_close_tolerates_residual_history_file(tmp_path, caplog):
+    root = tmp_path / "history"
+    root.mkdir()
+    path = root / "manifest.json"
+    path.write_text("{}")
+    residual = root / "leftover.tmp"
+    residual.write_text("retain unexpected files")
+    args = arguments()
+    args.shared_history_manifest_path = str(path)
+    supervisor = launcher.ClusterSupervisor(args, [], [], [], [])
+    try:
+        supervisor.close()
+        assert not path.exists()
+        assert residual.read_text() == "retain unexpected files"
+        assert "history" in caplog.text and "cleanup" in caplog.text
+        supervisor.close()  # Repeated cleanup is harmless even with a retained directory.
+    finally:
+        launcher.atexit.unregister(supervisor.close)
+
+
+def test_launcher_pool_error_does_not_skip_other_resources_or_manifests(tmp_path):
+    args = arguments()
+    args.shm_manifest_path = str(tmp_path / "relay.json")
+    root = tmp_path / "history"
+    root.mkdir()
+    args.shared_history_manifest_path = str(root / "manifest.json")
+    for path in (args.shm_manifest_path, args.shared_history_manifest_path):
+        Path(path).write_text("{}")
+    supervisor = launcher.ClusterSupervisor(args, [], [], [], [])
+    failure = RuntimeError("injected relay cleanup failure")
+    supervisor.relay = Mock(close=Mock(side_effect=failure))
+    server, history_pool = Mock(), Mock()
+    supervisor.history_server, supervisor.history_pool = server, history_pool
+    try:
+        with pytest.raises(RuntimeError) as error:
+            supervisor.close()
+        assert error.value is failure
+        server.close.assert_called_once()
+        history_pool.close.assert_called_once()
+        assert not root.exists()
+        assert not Path(args.shm_manifest_path).exists()
+        assert supervisor.history_server is supervisor.history_pool is None
+        supervisor.relay.close.side_effect = None
+        supervisor.close()
+        server.close.assert_called_once()
+        history_pool.close.assert_called_once()
+    finally:
+        launcher.atexit.unregister(supervisor.close)
+
+
+def test_launcher_keeps_history_mapping_if_its_directory_has_not_closed():
+    supervisor = launcher.ClusterSupervisor(arguments(), [], [], [], [])
+    error = RuntimeError("injected directory shutdown failure")
+    server = Mock(close=Mock(side_effect=error))
+    pool = Mock()
+    supervisor.history_server, supervisor.history_pool = server, pool
+    try:
+        with pytest.raises(RuntimeError) as result:
+            supervisor.close()
+        assert result.value is error
+        pool.close.assert_not_called()
+        assert supervisor.history_pool is pool
+        server.close.side_effect = None
+        supervisor.close()
+        pool.close.assert_called_once()
+    finally:
+        launcher.atexit.unregister(supervisor.close)
 
 
 def test_local_gpu_identity_and_all_ports_are_isolated():

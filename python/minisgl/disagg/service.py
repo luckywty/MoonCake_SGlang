@@ -618,6 +618,10 @@ class WorkerService(DramServiceMixin):
         self.s.prefill_manager.abort_req(ctx.uid)
         if ctx.req is not None:
             self.s.decode_manager.remove_req(ctx.req)
+        if ctx.job is not None:
+            # The scheduler is outside forward here. Seal the stopped producer
+            # before waiting for independent DRAM readers to finish.
+            ctx.job.seal(cancel=True)
         if not self._dram_can_free(ctx):
             return
         if (
@@ -631,7 +635,6 @@ class WorkerService(DramServiceMixin):
             if not self.backend.progress_receive(ctx.ticket, slots, cancel=True):
                 return  # A partial H2D still owns private GPU pages and its SHM reader.
         if ctx.job is not None:
-            ctx.job.seal(cancel=True)
             if not ctx.job.sources_done.is_set():
                 if ctx.job.done.is_set() and not ctx.job.safe_sources:
                     raise TransferBackendUnavailable("layer gather may still read private KV pages")
@@ -878,6 +881,11 @@ class WorkerService(DramServiceMixin):
             try:
                 if ctx.phase == "draining":
                     continue
+                if ctx.job is not None and ctx.job.cancelled.is_set() and ctx.job.error is not None:
+                    if isinstance(ctx.job.error, TransferBackendUnavailable):
+                        raise ctx.job.error  # A retired pump cannot finish normal cancellation.
+                    if not ctx.session.cancelled.is_set():
+                        self._fail(ctx.session, ctx.job.error)
                 if ctx.session.cancelled.is_set():
                     self._cancel(ctx)
                     continue

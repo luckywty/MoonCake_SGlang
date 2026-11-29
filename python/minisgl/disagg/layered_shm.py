@@ -422,9 +422,14 @@ class LayeredShmBackend(TcpTransferBackend):
                 job = active.popleft()
                 try:
                     if time.monotonic() - job.started > 3 * self.timeout:
-                        raise TransferBackendUnavailable(
-                            "shared relay peer did not prove H2D drain"
-                        )
+                        reason = "shared relay peer did not prove H2D drain"
+                        if getattr(job, "cancel_drained", False):
+                            reason = (
+                                "shared relay producer did not finish after H2D cancellation drained"
+                                if not job._producer_done
+                                else "shared relay source KV safety was not proven before timeout"
+                            )
+                        raise TransferBackendUnavailable(reason)
                     job._check_cancel()
                     if self._stop.is_set():
                         job.cancelled.set()

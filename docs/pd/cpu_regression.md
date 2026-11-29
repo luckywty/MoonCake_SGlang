@@ -61,6 +61,42 @@ SIGTERM 子进程清理用例已在本轮基线中通过，上节保留的是上
 [共享历史池说明](shared_dram_cache.md)。脚本的 `--help` 入口已检查，
 真实双进程 CUDA 注册、严格 NUMA 页驻留、跨路 H2D 带宽与端到端模型收益仍未验收。
 
+### 2026-11-29：共享内存异常清理与取消边界
+
+本轮基于 `main / 56e9de5`，先增加故障注入确认边界，再修改已证实的问题。
+
+| 核查项 | 修复前的实际结果 | 处理 |
+|---|---|---|
+| pin / allocate 在服务端执行后，客户端 receive 超时或断连并重试 | 四个用例均只执行一次目录变更，同一 seq 返回缓存回执；pin 引用能正常归零 | 保留已有 owner/seq 幂等实现，仅补回归 |
+| 历史池目录残留临时文件 | `rmdir()` 抛 ENOTEMPTY | 保留未知文件并记录告警，避免退出清理被目录残留打断 |
+| relay manifest 为 None / 空串 | `validate_shared_history()` 分别抛 TypeError / IsADirectoryError；`main_registered_budget()` 本身不读取 relay manifest | 在真实读取处补 ValueError；同时确认并修复预算 helper 缺少历史 manifest 时的同类异常 |
+| 单段注销、mmap close 或 unlink 失败 | 后续独立资源未尝试清理，注册回滚错误遮盖注册根因 | 逐段尝试后抛首个异常；保留失败段映射/名称供安全重试，注册异常保留为 cause |
+| H2D 取消已排干但生产者未结束 | 总超时报错仍指向对端 H2D；发送失败后排队的 Prefill 未及时取消 | 修正超时归因；调度边界尽快停止生产者并 seal，仍等待哨兵及全部 reader；致命异常继续上抛并退出 Worker |
+
+Launcher 在 relay 清理失败后继续关闭独立历史池。若历史目录服务自身尚未成功关闭，
+则保留其可能仍被访问的历史映射，待重试处理。所有子进程退出后才开始这些清理，顺序不变。
+`_pack`、`shared_dram_controller.py` 的 pending_writes 逻辑和 16 字节槽位头结构均未修改。
+
+新增 30 项 CPU 用例，完整四目录集合实际通过
+**507 passed、19 skipped、117 subtests passed、0 failed**，耗时 64.69 秒。
+报告：执行机 `/tmp/minisgl-shm-boundary-regression.xml`。
+修复前复现报告为 `/tmp/minisgl-shm-boundaries-before.xml`、`/tmp/minisgl-shm-cleanup-before.xml`。
+本次改动文件的 Black、Ruff 和 `git diff --check` 均通过。
+
+修改文件清单（以下路径相对仓库根目录）：
+
+- 生产代码：`python/minisgl/disagg/cluster_config.py`、`launcher.py`、`shm_relay_pool.py`、
+  `layered_shm.py`、`service.py`。
+- 新增测试：`tests/disagg/test_shm_cleanup.py`（12 项，覆盖 relay 与历史池子类）、
+  `tests/disagg/test_shm_sender_cancellation.py`（6 项）。
+- 扩展测试：`tests/integration/test_pd_cluster_config.py`（新增 3 项）、
+  `test_pd_shared_history.py`（新增 4 项）、`test_pd_shm.py`（新增 1 项）、
+  `test_shared_dram_config_routing.py`（新增 4 项）。
+- 验证记录：本文 `docs/pd/cpu_regression.md`。
+
+仍使用 CPU PyTorch；CUDA 错误通过受控 mock 注入，mmap/UDS/进程等沿用真实 CPU 集成路径。
+这些结果不代替实际驱动注销失败、跨 NUMA DMA 或 GPU 性能验收。提交信息以 Git 历史为准。
+
 在项目根目录、已安装测试依赖且允许本机 socket/子进程的环境中运行：
 
 ```bash

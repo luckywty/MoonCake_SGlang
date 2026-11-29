@@ -463,3 +463,72 @@ def test_lost_pin_response_replays_same_lease_without_double_refcount(monkeypatc
             assert directory.health()["readers"] == 0
         finally:
             client.close(drained=True)
+
+
+@pytest.mark.parametrize("operation", ["pin", "allocate"])
+@pytest.mark.parametrize("failure", [TimeoutError, ConnectionResetError])
+def test_receive_failure_after_directory_mutation_retries_same_sequence_once(
+    monkeypatch, operation, failure
+):
+    s = cpu_scheduler("prefill")
+    with history(s.layout) as (manifest, _, _, directory, _):
+        key = "e" * 64
+        if operation == "pin":
+            page = SharedPage.from_object(directory.allocate_write(key, 0, "seed")["page"])
+            directory.commit_write(page.numa_id, page.slot_id, page.generation, key)
+        method = "pin_prefix" if operation == "pin" else "allocate_write"
+        original = getattr(directory, method)
+        executed = threading.Event()
+        calls, sequences = [], []
+
+        def mutate(*args, **kwargs):
+            result = original(*args, **kwargs)
+            calls.append(result)
+            executed.set()
+            return result
+
+        monkeypatch.setattr(directory, method, mutate)
+        client = SharedDramClient(manifest)
+        connect = client._connect
+        injected = False
+
+        def connection():
+            nonlocal injected
+            connect()
+            send = client.channel.send
+
+            def record(message):
+                sequences.append(message["seq"])
+                return send(message)
+
+            monkeypatch.setattr(client.channel, "send", record)
+            if not injected:
+                injected = True
+
+                def lose_reply():
+                    assert executed.wait(
+                        3
+                    ), "server must mutate before the injected receive failure"
+                    raise failure("injected receive failure after server mutation")
+
+                monkeypatch.setattr(client.channel, "receive", lose_reply)
+
+        monkeypatch.setattr(client, "_connect", connection)
+        try:
+            if operation == "pin":
+                pages = client.pin_prefix([key])
+                assert len(pages) == len(calls) == directory.health()["readers"] == 1
+                assert pages[0].to_object() == calls[0][0]
+                client.unpin(pages)
+                assert directory.health()["readers"] == 0
+            else:
+                result = client.allocate([key], 0)
+                assert len(calls) == directory.stats["allocations"] == 1
+                assert result == calls
+                page = SharedPage.from_object(result[0]["page"])
+                assert page.generation == 1
+                client.written([page], success=False)  # No payload writer was submitted.
+                assert not directory.entries
+            assert sequences[:2] == [1, 1]
+        finally:
+            client.close(drained=True)

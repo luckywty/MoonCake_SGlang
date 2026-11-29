@@ -22,7 +22,7 @@ from minisgl.disagg.router import NoHealthyWorker, WorkerPool
 from minisgl.disagg.routing_policy import PolicyRouter, RoutingBucket, RoutingConfig
 from minisgl.disagg.service import WorkerService
 from minisgl.disagg.shm_relay_pool import FREE, READY, WRITING, SharedRelayPool, build_manifest
-from minisgl.disagg.transfer import TransferBackendUnavailable
+from minisgl.disagg.transfer import TransferBackendUnavailable, TransferError
 from minisgl.distributed.info import set_tp_info, try_get_tp_info
 from minisgl.kvcache.mha_pool import MHAKVCache
 from pd_cache_reference import (
@@ -284,6 +284,31 @@ def test_double_barrier_cancel_retains_slot_and_gpu_pages_until_h2d_completion()
         finally:
             Event.d2h.set()
             Event.h2d.set()
+
+
+def test_service_observes_sender_failure_and_seals_before_scheduling_more_prefill():
+    p = cpu_scheduler("prefill", max_running_req=8, prefill_budget=1)
+    d = cpu_scheduler("decode", max_running_req=8)
+    p.pd_service_config = d.pd_service_config = {"batch_wait_ms": 0}
+    with backend_pair(p, d) as (_, pb, db):
+        ps, ds = WorkerService(p, pb, 2), WorkerService(d, db, 2)
+        try:
+            item = reserve(ds, (1, 2, 3, 4, 5, 6, 7, 8), 5)
+            session = submit(ps, item)
+            ps._command(*ps.commands.get_nowait())  # Admitted, but producer has not run yet.
+            ctx = ps.contexts[session]
+            job = ctx.job
+            error = TransferError("injected sender failure while Prefill is queued")
+            job.error = error
+            job.cancelled.set()
+            ps._progress()
+            assert session.cancelled.is_set() and job._sealed
+            assert not p.prefill_manager.pending_list
+            until(job.done.is_set, step=lambda: (ps.step(), ds.step()))
+            assert job.sources_done.is_set() and not pb._fatal
+        finally:
+            ps.close()
+            ds.close()
 
 
 def test_stale_generation_owner_and_cross_host_notifications_are_rejected():

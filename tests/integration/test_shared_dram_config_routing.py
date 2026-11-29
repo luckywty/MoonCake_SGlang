@@ -129,6 +129,23 @@ def test_combined_registration_budget_counts_relay_and_history(configuration, tm
         )
 
 
+@pytest.mark.parametrize("path", [None, ""])
+def test_shared_history_relay_validation_rejects_missing_manifest(configuration, path):
+    config, _ = configuration
+    config = replace(config, pd_transfer_backend="shm_dram", pd_shm_manifest=path)
+    # The budget helper reads only the historical manifest, not the relay path.
+    assert main_registered_budget(config) == 0
+    with pytest.raises(ValueError, match="pd-shm-manifest"):
+        validate_shared_history(config, check_segments=False)
+
+
+@pytest.mark.parametrize("path", [None, ""])
+def test_main_registered_budget_rejects_missing_history_manifest(configuration, path):
+    config, _ = configuration
+    with pytest.raises(ValueError, match="pd-shared-dram-manifest"):
+        main_registered_budget(replace(config, pd_shared_dram_manifest=path))
+
+
 def test_combined_mooncake_host_sender_ring_is_checked_before_spawning(configuration):
     config, manifest = configuration
     config = replace(

@@ -289,23 +289,34 @@ class SharedRelayPool:
                     raise RuntimeError(f"cudaHostRegister returned {status}")
                 self._registered.append(address)
         except BaseException as exc:
-            self._unregister()
+            rollback = ""
+            try:
+                self._unregister()
+            except BaseException as rollback_exc:
+                rollback = f"; registration rollback also failed: {rollback_exc}"
             raise RuntimeError(
                 "shm_dram requires pinned shared memory; cudaHostRegister failed "
                 f"(RLIMIT_MEMLOCK={resource.getrlimit(resource.RLIMIT_MEMLOCK)}, "
                 f"bytes={self.manifest.registered_bytes}). Check memlock/driver support; "
-                "no unpinned fallback is allowed"
+                f"no unpinned fallback is allowed{rollback}"
             ) from exc
 
     def _unregister(self):
+        errors = []
         if self._registered:
             import torch
 
             for address in self._registered[:]:
-                status = torch.cuda.cudart().cudaHostUnregister(address)
-                if int(status[0] if isinstance(status, tuple) else status):
-                    raise RuntimeError("cudaHostUnregister failed; retain shared mapping")
-                self._registered.remove(address)
+                try:
+                    status = torch.cuda.cudart().cudaHostUnregister(address)
+                    if int(status[0] if isinstance(status, tuple) else status):
+                        raise RuntimeError("cudaHostUnregister failed; retain shared mapping")
+                except BaseException as exc:
+                    errors.append(exc)
+                else:
+                    self._registered.remove(address)
+        if errors:
+            raise errors[0]
 
     def offset(self, node, slot):
         if (
@@ -335,14 +346,36 @@ class SharedRelayPool:
         )
 
     def close(self):
-        self._unregister()
-        for region in self.regions.values():
-            region.close()
-        self.regions.clear()
-        for name in self._created:
-            if _libc().shm_unlink(name.encode()) and ctypes.get_errno() != 2:
-                raise OSError(ctypes.get_errno(), f"shm_unlink({name}) failed")
-        self._created.clear()
+        errors, retained = [], set()
+        try:
+            self._unregister()
+        except BaseException as exc:
+            errors.append(exc)
+        registered = set(self._registered)
+        for node, region in list(self.regions.items()):
+            name = self.manifest.segment_name(node)
+            try:
+                if registered and ctypes.addressof(ctypes.c_char.from_buffer(region)) in registered:
+                    retained.add(name)  # This mapping still belongs to CUDA; do not unmap it.
+                    continue
+                region.close()
+            except BaseException as exc:
+                errors.append(exc)
+                retained.add(name)
+            else:
+                del self.regions[node]
+        for name in self._created[:]:
+            if name in retained:
+                continue
+            try:
+                if _libc().shm_unlink(name.encode()) and ctypes.get_errno() != 2:
+                    raise OSError(ctypes.get_errno(), f"shm_unlink({name}) failed")
+            except BaseException as exc:
+                errors.append(exc)
+            else:
+                self._created.remove(name)
+        if errors:
+            raise errors[0]
 
 
 @dataclass(frozen=True)
