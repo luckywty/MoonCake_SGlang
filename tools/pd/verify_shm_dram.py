@@ -15,11 +15,10 @@ import os
 import signal
 import statistics
 import time
-from pathlib import Path
 from uuid import uuid4
 
 
-def _gpu_process(encoded, gpu, numa_id, pipe, iterations):
+def _gpu_process(encoded, gpu, numa_id, cpu_node, pipe, iterations):
     # Spawn, rather than fork, and initialize CUDA only after GPU/CPU affinity.
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     from minisgl.disagg.numa import bind_worker
@@ -27,7 +26,7 @@ def _gpu_process(encoded, gpu, numa_id, pipe, iterations):
 
     pool = None
     try:
-        bind_worker(numa_id)
+        bind_worker(numa_id, cpu_node=cpu_node)
         import torch
 
         torch.cuda.set_device(0)
@@ -41,6 +40,8 @@ def _gpu_process(encoded, gpu, numa_id, pipe, iterations):
                 "status": "registered",
                 "gpu": gpu,
                 "numa_id": numa_id,
+                "cpu_numa_id": numa_id if cpu_node is None else cpu_node,
+                "cpus": sorted(os.sched_getaffinity(0)),
                 "registered_segments": len(pool._registered),
                 "registered_bytes": manifest.registered_bytes,
                 "device": torch.cuda.get_device_name(0),
@@ -112,7 +113,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefill-gpu", default="0", help="Physical GPU id/UUID")
     parser.add_argument("--decode-gpu", default="1", help="Physical GPU id/UUID")
-    parser.add_argument("--numa-nodes", help="Comma-separated OS node ids; default: discover sysfs")
+    parser.add_argument("--prefill-cpu-numa-node", type=int, help="CPU node; default: P GPU node")
+    parser.add_argument("--decode-cpu-numa-node", type=int, help="CPU node; default: D GPU node")
+    parser.add_argument("--numa-nodes", help="Relay OS node ids; default: selected GPUs' nodes")
     parser.add_argument("--bytes", type=int, default=4 * 1024**2, help="Bytes per test slot")
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--timeout", type=float, default=60)
@@ -121,18 +124,27 @@ def main(argv=None):
         parser.error(
             "bytes must be a positive multiple of 256; iterations/timeout must be positive"
         )
+    if args.prefill_gpu == args.decode_gpu:
+        parser.error("use two distinct GPUs")
+    if any(
+        node is not None and node < 0
+        for node in (args.prefill_cpu_numa_node, args.decode_cpu_numa_node)
+    ):
+        parser.error("CPU NUMA nodes must be nonnegative")
     from minisgl.disagg.cluster_config import host_staging_plan
     from minisgl.disagg.numa import gpu_numa_nodes
     from minisgl.disagg.shm_relay_pool import SharedRelayPool, build_manifest
 
     gpus = [args.prefill_gpu, args.decode_gpu]
     mapping = gpu_numa_nodes(gpus)
+    cpu_nodes = dict(zip(gpus, (args.prefill_cpu_numa_node, args.decode_cpu_numa_node)))
     nodes = (
         sorted({int(n) for n in args.numa_nodes.split(",")})
         if args.numa_nodes
-        else sorted(int(p.name[4:]) for p in Path("/sys/devices/system/node").glob("node[0-9]*"))
+        else sorted(set(mapping.values()))
     )
-    nodes = nodes or [0]
+    if len(nodes) not in (1, 2) or any(mapping[g] not in nodes for g in gpus):
+        parser.error("relay needs one/two NUMA nodes containing both GPUs' NUMA nodes")
     plan = host_staging_plan(
         max_seq_len=args.bytes // 2,
         bytes_per_token=2,
@@ -169,7 +181,14 @@ def main(argv=None):
             parent, child = ctx.Pipe()
             process = ctx.Process(
                 target=_gpu_process,
-                args=(manifest.to_json(), gpu, mapping[gpu], child, args.iterations),
+                args=(
+                    manifest.to_json(),
+                    gpu,
+                    mapping[gpu],
+                    cpu_nodes[gpu],
+                    child,
+                    args.iterations,
+                ),
             )
             process.start()
             child.close()
@@ -182,6 +201,7 @@ def main(argv=None):
                     "host_id": manifest.host_id,
                     "pool": manifest.name,
                     "nodes": nodes,
+                    "numa_residency_verified": True,
                     "registrations": registrations,
                 }
             ),

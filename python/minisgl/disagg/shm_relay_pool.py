@@ -16,7 +16,7 @@ import re
 import struct
 from dataclasses import asdict, dataclass
 
-from .numa import bind_cpu, bind_memory, host_id
+from .numa import bind_cpu, bind_memory, bind_memory_policy, host_id, verify_memory_residency
 
 ALIGNMENT = 256
 HEADER = struct.Struct("<QQ")  # generation, state (writer is always the owning P)
@@ -219,18 +219,28 @@ def _map(name, size, create=False):
 
 
 def _initialize(name, size, node, pipe):
+    region = None
     try:
-        bind_cpu(node)
+        bind_cpu(node, allow_fallback=True)
+        # A memory node need not have a CPU in this container's cpuset. Enforce
+        # its allocation policy even when first-touch runs on another node.
+        bind_memory_policy(node)
         region = _map(name, size)
         address = ctypes.addressof(ctypes.c_char.from_buffer(region))
         bind_memory(address, size, node)
-        ctypes.memset(address, 0, size)  # first touch AFTER mbind, on the target node
+        ctypes.memset(address, 0, size)  # first touch AFTER policy + mbind
+        verify_memory_residency(address, size, node)
         region.close()
+        region = None
         pipe.send(None)
     except BaseException as exc:
         pipe.send(f"{type(exc).__name__}: {exc}")
     finally:
-        pipe.close()
+        try:
+            if region is not None:
+                region.close()
+        finally:
+            pipe.close()
 
 
 class SharedRelayPool:

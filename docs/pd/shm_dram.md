@@ -22,7 +22,8 @@ PYTHONPATH=python python -m minisgl.disagg.launcher \
 需要 Linux POSIX SHM、libnuma、可用的 NUMA CPU/memory cpuset、足够的 `/dev/shm`
 容量和 memlock 配额。`mbind(MPOL_BIND)` / `set_mempolicy` 或 `cudaHostRegister`
 失败会显式报错。没有 pageable 或其他传输后端的静默回退；需要换用 `host_dram`
-时应停止该集群并用 Mooncake 参数重新启动。当前支持 TP=1、MHA KV、单或双 NUMA。
+时应停止该集群并用 Mooncake 参数重新启动。当前支持 TP=1、MHA KV、中转池包含一或两个
+NUMA 节点；宿主机可以有更多节点，通过 `--pd-shm-numa-nodes` 选择中转节点。
 
 启动器通过 GPU PCI BDF 的 sysfs `numa_node` 探测 NUMA，BDF 来自 `nvidia-smi`；
 未知、缺失、`-1` 归零。测试/容器可以显式注入：
@@ -40,6 +41,13 @@ export MINISGL_NUMA_NODES=0,1
 显式 GPU 映射优先，`--prefill-numa-nodes` / `--decode-numa-nodes` 可覆盖亲和节点。
 Worker 在模型加载前执行 CPU 亲和及内存策略绑定。单 NUMA 所有 Worker 为节点 0。
 
+CPU 配额与 GPU 所在节点不一致时，使用 `--prefill-cpu-numa-nodes` /
+`--decode-cpu-numa-nodes` 独立指定每个 Worker 的 CPU 节点（每 Worker 一个值）。
+它们不改变 `pd_numa_id`、GPU 拓扑、内存策略、共享段身份或选路亲和。
+未指定时仍要求 GPU/亲和节点有可用 CPU；显式指定但没有获准 CPU 时直接报错。
+旧 `--prefill-numa-nodes` / `--decode-numa-nodes` 仍保留原来的亲和覆盖语义。
+八节点容器的配置与预检命令见 [受限 CPU 集合下的 NUMA 验收](numa_container_preflight.md)。
+
 ## 容量与生命周期
 
 启动器唯一拥有两块命名段 `<pool>_numa_0/1`（单路一块），每个 P 在本地段拥有
@@ -54,7 +62,10 @@ Worker 在模型加载前执行 CPU 亲和及内存策略绑定。单 NUMA 所�
 GPU scratch 只含一个层组和 token 索引，不把整个 SHM 容量从 HBM 预留扣除。
 本地 DRAM 缓存的 `--pd-dram-cache-bytes` 独立计费。
 
-启动器在绑定目标 NUMA 的辅助进程中对段执行 `mbind` 后 first-touch；各 Worker 独立
+启动器优先让辅助进程使用目标节点的获准 CPU；目标节点没有可用 CPU 时，辅助进程使用
+继承的获准 CPU 集合。它先设置目标内存节点的 `set_mempolicy(MPOL_BIND)`，再执行
+`mbind` 和 first-touch，最后从自身 `/proc/self/numa_maps` 核验整段页面驻留。
+CPU 位置的调整不会放宽内存节点约束；策略或驻留失败时启动失败。各 Worker 独立
 `cudaHostRegister(..., cudaHostRegisterDefault)`。命名段使用显式 `shm_open/shm_unlink`，
 不受 Python resource tracker 的提前 unlink 影响。启动失败、正常退出、SIGINT/SIGTERM
 和 atexit 清理先终止/等待所有 Worker，再 unlink 段和删除 manifest。
@@ -123,5 +134,8 @@ PYTHONPATH=python python tools/pd/verify_shm_dram.py \
 脚本严格 first-touch/mbind，让两个独立 CUDA 进程同时保有所有段的 Host 注册，
 用进程内 CUDA event 完成屏障、控制管道传递通知，校验数据，输出每个 NUMA 段到各 GPU
 的本地/跨路 D2H/H2D CUDA event 中位带宽及包含提交/等待开销的 wall 带宽。
-它测量原始 copy；模型端到端数值、TTFT/TPOT、gather/scatter 开销、持续并发、NUMA 实际驻留
+脚本默认只选择两张测试 GPU 的实际 NUMA 节点，可用 `--numa-nodes` 显式选择一或两个节点。
+`--prefill-cpu-numa-node` / `--decode-cpu-numa-node` 独立选择测试进程的 CPU 节点。
+初始化已严格核验实际驻留；脚本输出 `numa_residency_verified`、CPU 集合和真实 GPU NUMA 身份。
+它测量原始 copy；模型端到端数值、TTFT/TPOT、gather/scatter 开销、持续并发
 和不同驱动/拓扑支持仍需后续真机验收。

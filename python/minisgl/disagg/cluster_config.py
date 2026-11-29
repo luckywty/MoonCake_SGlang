@@ -349,6 +349,7 @@ class WorkerSpec:
     dram_port: int | None = None
     numa_id: int = 0
     host_id: str = ""
+    cpu_numa_node: int | None = None
 
     @property
     def endpoint(self):
@@ -398,7 +399,15 @@ def local_plan(args, visible_gpus, *, topology=None):
         ("prefill", n, pg, values(args.prefill_numa_nodes), values(args.prefill_rdma_devices)),
         ("decode", m, dg, values(args.decode_numa_nodes), values(args.decode_rdma_devices)),
     ):
-        if numa and len(numa) != count or hcas and len(hcas) != count:
+        cpu_numa = values(getattr(args, f"{role}_cpu_numa_nodes", None))
+        if (
+            numa
+            and len(numa) != count
+            or hcas
+            and len(hcas) != count
+            or cpu_numa
+            and len(cpu_numa) != count
+        ):
             raise ValueError("NUMA/HCA mappings must have one entry per Worker")
         for i, gpu in enumerate(gpus):
             index = len(specs)
@@ -408,7 +417,8 @@ def local_plan(args, visible_gpus, *, topology=None):
             if getattr(args, "dram_remote_enabled", False):
                 dram_port = getattr(args, "base_dram_port", 25000) + index
             node = int(numa[i]) if numa else None
-            if node is not None and node < 0:
+            cpu_node = int(cpu_numa[i]) if cpu_numa else None
+            if (node is not None and node < 0) or (cpu_node is not None and cpu_node < 0):
                 raise ValueError("NUMA nodes must be nonnegative")
             hca = hcas[i].replace("+", ",") if hcas else ""
             if any(not token or "/" in token for token in hca.split(",")) and hca:
@@ -427,6 +437,7 @@ def local_plan(args, visible_gpus, *, topology=None):
                     dram_port,
                     node if node is not None else topology[gpu],
                     host_id(),
+                    cpu_node,
                 )
             )
     validate_cluster_ports(

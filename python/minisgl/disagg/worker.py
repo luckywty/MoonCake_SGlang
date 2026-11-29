@@ -57,6 +57,9 @@ def validate_split_config(config) -> None:
         raise ValueError("Phase 2 requires real weights and unquantized KV")
     if config.max_extend_tokens < 1 or config.max_running_req < 1:
         raise ValueError("split worker requires positive prefill and request capacity")
+    cpu_node = getattr(config, "pd_cpu_numa_id", None)
+    if cpu_node is not None and (type(cpu_node) is not int or cpu_node < 0):
+        raise ValueError("Worker CPU NUMA node must be a nonnegative integer")
     if getattr(config, "pd_dram_cache_mode", "private") == "shared_shm":
         from .cluster_config import validate_shared_history
 
@@ -683,11 +686,12 @@ def launch_split_worker(args) -> None:
         if (
             args.pd_transfer_backend == "shm_dram"
             or getattr(args, "pd_dram_cache_mode", "private") == "shared_shm"
+            or getattr(args, "pd_cpu_numa_id", None) is not None
         ):
             from .numa import bind_worker
 
             validate_split_config(args)
-            bind_worker(args.pd_numa_id)
+            bind_worker(args.pd_numa_id, cpu_node=getattr(args, "pd_cpu_numa_id", None))
         with socket.create_server((args.server_host, args.server_port)) as listener:
             backend = create_transfer_backend(args)
             with torch.inference_mode():

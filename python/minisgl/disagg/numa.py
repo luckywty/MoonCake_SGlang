@@ -6,7 +6,9 @@ import ctypes
 import ctypes.util
 import hashlib
 import json
+import mmap
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -102,14 +104,17 @@ def host_numa_nodes(*, override=None):
 def node_cpus(node):
     cpus = set()
     text = Path(f"/sys/devices/system/node/node{node}/cpulist").read_text().strip()
-    for part in text.split(","):
+    for part in filter(None, text.split(",")):
         ends = [int(x) for x in part.split("-")]
         cpus.update(range(ends[0], ends[-1] + 1))
     return cpus & os.sched_getaffinity(0)
 
 
-def bind_cpu(node):
+def bind_cpu(node, *, allow_fallback=False):
+    """Use local permitted CPUs; only SHM initializers may borrow other CPUs."""
     cpus = node_cpus(node)
+    if not cpus and allow_fallback:
+        cpus = os.sched_getaffinity(0)
     if not cpus:
         raise RuntimeError(f"NUMA {node} has no CPU available in this process's cpuset")
     os.sched_setaffinity(0, cpus)
@@ -123,6 +128,8 @@ def _numa_lib():
 
 
 def _mask(node):
+    if type(node) is not int or node < 0:
+        raise ValueError("NUMA node must be a nonnegative integer")
     bits = ctypes.sizeof(ctypes.c_ulong) * 8
     mask = (ctypes.c_ulong * (node // bits + 1))()
     mask[node // bits] = 1 << (node % bits)
@@ -139,14 +146,48 @@ def bind_memory(address, size, node):
         ctypes.c_ulong,
         ctypes.c_uint,
     ]
-    if lib.mbind(address, size, 2, _mask(node), node + 1, 0):  # MPOL_BIND
+    lib.mbind.restype = ctypes.c_long
+    mask = _mask(node)
+    # Linux get_nodes() subtracts one before copying the bitmap. Match libnuma:
+    # capacity in bits + 1, including when the selected bit ends a machine word.
+    maxnode = ctypes.sizeof(mask) * 8 + 1
+    if lib.mbind(address, size, 2, mask, maxnode, 0):  # MPOL_BIND
         raise OSError(ctypes.get_errno(), f"mbind(MPOL_BIND) failed for NUMA {node}")
 
 
-def bind_worker(node):
-    """Run before importing the model or allocating CUDA/host pools."""
-    bind_cpu(node)
+def bind_memory_policy(node):
+    """Set this thread's allocation policy without changing its CPU affinity."""
     lib = _numa_lib()
     lib.set_mempolicy.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_ulong), ctypes.c_ulong]
-    if lib.set_mempolicy(2, _mask(node), node + 1):
+    lib.set_mempolicy.restype = ctypes.c_long
+    mask = _mask(node)
+    if lib.set_mempolicy(2, mask, ctypes.sizeof(mask) * 8 + 1):
         raise OSError(ctypes.get_errno(), f"set_mempolicy(MPOL_BIND) failed for NUMA {node}")
+
+
+def bind_worker(node, *, cpu_node=None):
+    """Bind before model/CUDA allocation, keeping GPU locality separate from CPUs."""
+    bind_cpu(node if cpu_node is None else cpu_node)
+    bind_memory_policy(node)
+
+
+def verify_memory_residency(address, size, node, *, numa_maps=Path("/proc/self/numa_maps")):
+    """Check every touched base page while the initializer still maps the segment."""
+    entry = next(
+        (line for line in numa_maps.read_text().splitlines() if line.startswith(f"{address:x} ")),
+        None,
+    )
+    resident = {}
+    if entry is not None:
+        resident = {
+            int(match[1]): int(match[2])
+            for field in entry.split()
+            if (match := re.fullmatch(r"N(\d+)=(\d+)", field))
+        }
+    pages = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+    if resident.get(node, 0) != pages or sum(resident.values()) != pages:
+        raise RuntimeError(
+            f"NUMA {node} residency check failed: expected {pages} pages; "
+            f"resident={resident}; mapping={entry}"
+        )
+    return resident

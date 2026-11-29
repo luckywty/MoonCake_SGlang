@@ -47,6 +47,7 @@ class ServerArgs(SchedulerConfig):
     pd_dram: DramConfig = field(default_factory=DramConfig)
     pd_shm_manifest: str | None = None
     pd_numa_id: int = 0
+    pd_cpu_numa_id: int | None = None
     pd_host_id: str = ""
     pd_shm_overflow_slots: int = 1
     pd_shm_local_wait_ms: float = 1.0
@@ -137,6 +138,9 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
     parser.add_argument("--pd-shm-manifest", default=os.environ.get("MINISGL_SHM_MANIFEST"))
     parser.add_argument("--pd-numa-id", type=int, default=0)
+    parser.add_argument(
+        "--pd-cpu-numa-id", type=int, help="CPU node; defaults to the GPU/host-memory NUMA node"
+    )
     parser.add_argument("--pd-host-id", default="")
     parser.add_argument("--pd-shm-overflow-slots", type=int, default=1)
     parser.add_argument("--pd-shm-local-wait-ms", type=float, default=1.0)
@@ -364,6 +368,10 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
         parser.error("--disaggregation-decode-enable-radix-cache requires --worker-role decode")
     if kwargs["worker_role"] == WorkerRole.UNIFIED.value and kwargs["pd_transfer_backend"] != "tcp":
         parser.error("--pd-transfer-backend mooncake requires a split worker role")
+    if kwargs["pd_cpu_numa_id"] is not None and (
+        kwargs["pd_cpu_numa_id"] < 0 or kwargs["worker_role"] == WorkerRole.UNIFIED.value
+    ):
+        parser.error("--pd-cpu-numa-id requires a split worker and a nonnegative NUMA node")
     if kwargs["worker_role"] != WorkerRole.UNIFIED.value:
         te_port = kwargs["pd_mooncake_port"]
         if te_port is not None and (

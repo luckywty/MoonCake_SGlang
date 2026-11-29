@@ -1,11 +1,14 @@
 from dataclasses import asdict, replace
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 import torch
+from minisgl.disagg import launcher
 from minisgl.disagg.cluster_config import (
     host_staging_plan,
+    local_plan,
     main_registered_budget,
     validate_shared_history,
 )
@@ -127,6 +130,84 @@ def test_combined_registration_budget_counts_relay_and_history(configuration, tm
         validate_shared_history(
             replace(config, pd_max_registered_bytes=total - 1), check_segments=False
         )
+
+
+@pytest.mark.parametrize("source", ["cli", "env", "legacy"])
+def test_history_inventory_is_independent_of_relay_and_cpu_nodes(
+    configuration, tmp_path, monkeypatch, source
+):
+    config, _ = configuration
+    monkeypatch.delenv("MINISGL_SHARED_DRAM_NUMA_NODES", raising=False)
+    monkeypatch.setenv("MINISGL_NUMA_NODES", "3,4")
+    extra = []
+    all_nodes = ",".join(map(str, range(8)))
+    if source == "cli":
+        extra = ["--pd-shared-dram-numa-nodes", all_nodes]
+        monkeypatch.setenv("MINISGL_SHARED_DRAM_NUMA_NODES", "3,4")
+    elif source == "env":
+        monkeypatch.setenv("MINISGL_SHARED_DRAM_NUMA_NODES", all_nodes)
+    args = launcher.parser().parse_args(
+        [
+            "--model",
+            "/missing",
+            "--pd-transfer-backend",
+            "shm_dram",
+            "--pd-dram-cache-mode",
+            "shared_shm",
+            "--pd-shm-numa-nodes",
+            "3,4",
+            "--gpu-numa-map",
+            '{"0":3,"1":4}',
+            "--prefill-cpu-numa-nodes",
+            "0",
+            "--decode-cpu-numa-nodes",
+            "4",
+            *extra,
+        ]
+    )
+    specs = local_plan(args, ["0", "1"])
+    plan = host_staging_plan(
+        max_seq_len=64,
+        bytes_per_token=128,
+        layers=2,
+        layers_per_chunk=1,
+        staging_slots=3,
+        max_transfer_bytes=4096,
+        max_registered_bytes=65536,
+        rows=8,
+        prefill=True,
+    )
+    relay = build_manifest(
+        f"relay_{uuid4().hex}",
+        [("p-0", 3)],
+        plan,
+        bytes_per_token=128,
+        layers=2,
+        layers_per_chunk=1,
+        local_slots=2,
+        overflow_slots=1,
+        numa_nodes=(3, 4),
+    )
+    path = tmp_path / "relay.json"
+    path.write_text(relay.to_json())
+    args.shm_manifest, args.shm_manifest_path = relay, str(path)
+    config = replace(
+        config,
+        pd_transfer_backend="shm_dram",
+        pd_dram=DramConfig(capacity_bytes=32768),
+        pd_max_registered_bytes=65536,
+    )
+    try:
+        launcher.prepare_shared_history(args, specs, config)
+        history = SharedDramManifest.from_json(Path(args.shared_history_manifest_path).read_text())
+        expected = {3, 4} if source == "legacy" else set(range(8))
+        assert set(history.node_slots) == expected
+        assert history.worker_numa == {"p-0": 3, "d-0": 4}
+        assert set(relay.node_slots) == {3, 4}
+        assert [s.cpu_numa_node for s in specs] == [0, 4]
+    finally:
+        if hasattr(args, "shared_history_manifest_path"):
+            launcher._remove_history_manifest(args.shared_history_manifest_path)
 
 
 @pytest.mark.parametrize("path", [None, ""])

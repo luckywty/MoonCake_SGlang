@@ -253,8 +253,15 @@ def test_mbind_precedes_first_touch(monkeypatch):
     m = manifest(nodes=(0,), workers=(("p-0", 0),))
     owner = shm.SharedRelayPool(m, create=True, initialize=False)
     calls, sent = [], []
-    monkeypatch.setattr(shm, "bind_cpu", lambda node: calls.append("cpu"))
+
+    def cpu(node, *, allow_fallback):
+        assert node == 0 and allow_fallback
+        calls.append("cpu")
+
+    monkeypatch.setattr(shm, "bind_cpu", cpu)
+    monkeypatch.setattr(shm, "bind_memory_policy", lambda node: calls.append("policy"))
     monkeypatch.setattr(shm, "bind_memory", lambda *args: calls.append("mbind"))
+    monkeypatch.setattr(shm, "verify_memory_residency", lambda *args: calls.append("residency"))
     memset = ctypes.memset
     monkeypatch.setattr(
         shm.ctypes, "memset", lambda *args: (calls.append("touch"), memset(*args))[1]
@@ -266,7 +273,48 @@ def test_mbind_precedes_first_touch(monkeypatch):
             0,
             SimpleNamespace(send=sent.append, close=lambda: None),
         )
-        assert calls == ["cpu", "mbind", "touch"] and sent == [None]
+        assert calls == ["cpu", "policy", "mbind", "touch", "residency"] and sent == [None]
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize(
+    "failed_step", ["bind_memory_policy", "bind_memory", "verify_memory_residency"]
+)
+def test_initializer_failure_closes_its_mapping_and_reports_error(monkeypatch, failed_step):
+    from unittest.mock import Mock
+
+    m = manifest(nodes=(0,), workers=(("p-0", 0),))
+    owner = shm.SharedRelayPool(m, create=True, initialize=False)
+    mapped, sent = [], []
+    original_map = shm._map
+
+    def mapped_region(*args):
+        region = original_map(*args)
+        mapped.append(region)
+        return region
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(f"injected {failed_step} failure")
+
+    monkeypatch.setattr(shm, "_map", mapped_region)
+    monkeypatch.setattr(shm, "bind_cpu", lambda *args, **kwargs: None)
+    monkeypatch.setattr(shm, "bind_memory_policy", lambda *args: None)
+    monkeypatch.setattr(shm, "bind_memory", lambda *args: None)
+    monkeypatch.setattr(shm, "verify_memory_residency", lambda *args: None)
+    monkeypatch.setattr(shm, failed_step, fail)
+    closed = Mock()
+    try:
+        shm._initialize(
+            m.segment_name(0),
+            m.segment_bytes(0),
+            0,
+            SimpleNamespace(send=sent.append, close=closed),
+        )
+        assert len(sent) == 1 and failed_step in sent[0]
+        assert all(region.closed for region in mapped)
+        assert not owner.regions[0].closed
+        closed.assert_called_once()
     finally:
         owner.close()
 

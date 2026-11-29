@@ -129,6 +129,46 @@ TVM_FFI_DISABLE_TORCH_C_DLPACK=1 FLUXINFER_TEST_PYTHON=python bash tools/pd/test
 假定 EOS 请求不连接 D。这与现有 reserve-first 协议冲突。替换后的真实 TCP 用例连接有效 D，
 检查 `reserve → prefill → release`、不发送 `prepare/send/commit`、接收 KV 计数不增长，且两端资源回到空闲。
 
+### 2026-11-29：受限 CPU 集合与八节点历史池适配
+
+本轮在 `66f173d` 上修改本地工作区，修复 `mbind` / `set_mempolicy` 的 `maxnode`
+参数，按 libnuma 的约定传入掩码容量位数加一。新增独立 Worker CPU 节点配置、
+独立历史池节点清单，以及初始化时严格内存策略和整段实际驻留检查。
+初始化进程可借用获准 CPU；Worker 没有本地 CPU 时仍须显式配置 CPU 节点。
+
+新增 32 项回归，覆盖节点 0/7/63/64/127/128 的掩码 ABI、错误传播、受限 CPU 集合、
+驻留缺失/偏离/不完整、初始化失败关闭映射、CPU 与 GPU 身份分离、Worker 绑定先于
+后端创建，以及两节点中转池与八节点历史池同时配置和 CLI/环境变量兼容优先级。
+
+实际执行结果：
+
+- 定向集合 **91 passed**，10.59 秒，含真实本机 UDS/共享内存用例；之后补入两项用例。
+- 最终沙箱内扩展集合 **201 passed、2 deselected**，11.08 秒；两项排除的是依赖 UDS 的
+  路由参数化用例，它们已包含在前述通过的定向集合中。
+- 修改的 Python 文件 Ruff、Black 格式及 `git diff --check` 通过；Launcher、两个 GPU
+  预检脚本和 `python -m minisgl` 新参数分派的 `--help` 入口检查通过。
+
+最终沙箱内命令：
+
+```bash
+TVM_FFI_DISABLE_TORCH_C_DLPACK=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python \
+  .venv/bin/python -m pytest \
+  tests/disagg/test_numa.py tests/disagg/test_shm_relay_pool.py \
+  tests/disagg/test_shm_cleanup.py tests/disagg/test_shm_sender_cancellation.py \
+  tests/disagg/test_shared_dram_directory.py \
+  tests/integration/test_pd_cluster_config.py \
+  tests/integration/test_shared_dram_config_routing.py \
+  tests/integration/test_pd_startup_validation.py tests/core tests/misc \
+  -k 'not test_router_cost_prefers_p_local_to_shared_prefix_and_keeps_hints_non_authoritative' \
+  -q -x -o addopts='' -p no:cacheprovider --tb=short \
+  --junitxml=/tmp/minisgl-numa-container-sandbox.xml
+```
+
+定向报告为 `/tmp/minisgl-numa-container-targeted.xml`。四目录完整回归的沙箱外运行请求
+未获批准，**本轮没有重跑完整集合**；此前的 507 passed、19 skipped 是上一轮结果。
+本地仍为 CPU PyTorch；NUMA 系统调用契约和驻留解析有模拟测试，真实八节点 SHM 驻留、
+双进程 CUDA 注册及 DMA 须在租机运行 [NUMA 验收命令](numa_container_preflight.md)。
+
 ## 覆盖映射
 
 下表数量包含参数化展开，DRAM/路由文件还包含此前已有用例。

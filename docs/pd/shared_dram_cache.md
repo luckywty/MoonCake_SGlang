@@ -80,8 +80,10 @@ RPC 序号与缓存回执防止丢失 pin/allocate 回执重试时重复增加�
 目录/回执状态无法确认时 Worker 停止服务，依靠进程退出边界回收，不继续冒险复用内存。
 目录不能在保留旧 SHM/DMA 所有者的情况下无状态重启。
 
-Launcher 独占创建和 unlink。先由目标 NUMA 初始化子进程执行 CPU 绑定、`mbind(MPOL_BIND)`、
-first-touch，再启动服务和 Worker；每个 GPU Worker 映射并 `cudaHostRegister` 全部分段。
+Launcher 独占创建和 unlink。初始化子进程优先使用目标节点的获准 CPU，无本地 CPU 时可使用
+继承的获准 CPU 集合；目标内存节点仍通过 `set_mempolicy(MPOL_BIND)`、`mbind(MPOL_BIND)`、
+first-touch 和整段 `/proc/self/numa_maps` 驻留核验严格保证。
+完成后再启动服务和 Worker；每个 GPU Worker 映射并 `cudaHostRegister` 全部分段。
 memlock、NUMA 策略或驱动不支持时显式报错，禁止未锁页降级。正常退出、异常和
 SIGINT/SIGTERM 均先停止并等待所有子进程，再关闭目录和 unlink。SIGKILL 无法执行清理钩子。
 
@@ -117,6 +119,16 @@ Mooncake `host_dram` 继续用 `host_staging_plan` 校验 sender ring / receive 
 不改变生产环境严格的 NUMA 绑定要求。Launcher 生成权限受限的 manifest 与本地 socket；
 其中的 secret 不包含在 Worker health/capabilities 返回中。
 
+历史池可用 `--pd-shared-dram-numa-nodes 0,1,2,3,4,5,6,7` 独立选择节点，
+对应环境变量为 `MINISGL_SHARED_DRAM_NUMA_NODES`。优先级为：历史池 CLI 参数、历史池环境变量、
+旧 `--pd-shm-numa-nodes`、旧 `MINISGL_NUMA_NODES`、默认主机清单。
+未提供历史池独立配置时保留旧行为，包括 GPU 模拟拓扑下的清单推导；显式历史清单不会被
+GPU 映射缩减。`--pd-shm-numa-nodes 3,4` 与历史池八节点可以同时配置。
+
+CPU 节点通过 `--prefill-cpu-numa-nodes` / `--decode-cpu-numa-nodes` 独立设置；
+它们不改变 GPU 所在节点，也不减少历史池可使用的内存节点。
+完整示例见 [受限 CPU 集合下的 NUMA 验收](numa_container_preflight.md)。
+
 ## 验证
 
 CPU 回归命令与实际结果见 [cpu_regression.md](cpu_regression.md)。新增用例覆盖
@@ -132,5 +144,6 @@ PYTHONPATH=python python tools/pd/verify_shared_dram_history.py \
 
 选 NUMA 0 上的 P GPU、NUMA 1 上的 D GPU。两个进程同时注册全部 SHM，D 依次向各 NUMA
 发布完整页，P 从原段直接 H2D/Scatter 并验证全层 K/V；输出同/跨 NUMA D2H、H2D 带宽与
-设备信息。当前 CPU 环境仅检查脚本入口，真实 CUDA 注册、双路跨路正确性/带宽、
+设备信息。可用 `--prefill-cpu-numa-node` / `--decode-cpu-numa-node` 指定 CPU 位置；
+每段 first-touch 后严格核验整段实际驻留。当前开发环境没有 CUDA，真实 CUDA 注册、双路跨路正确性/带宽、
 CUDA 流重叠、模型 TTFT/TPOT 和长期负载稳定性仍须真机验收。

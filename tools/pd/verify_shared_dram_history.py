@@ -55,13 +55,14 @@ def _copy(destination, source, stream, iterations):
     }
 
 
-def _gpu_process(encoded, layout_data, gpu, numa_id, writer, pipe, iterations):
+def _gpu_process(encoded, layout_data, gpu, numa_id, cpu_node, writer, pipe, iterations):
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     pool = client = None
     try:
         from minisgl.disagg.numa import bind_worker
 
-        bind_worker(numa_id)  # Before CUDA initialization and GPU workspace allocation.
+        # Preserve GPU locality when its local CPUs are outside the container cpuset.
+        bind_worker(numa_id, cpu_node=cpu_node)
         import torch
         from minisgl.disagg.prefix_hash import PrefixHashSpec
         from minisgl.disagg.shared_dram_directory import SharedDramClient
@@ -99,6 +100,8 @@ def _gpu_process(encoded, layout_data, gpu, numa_id, writer, pipe, iterations):
                 "status": "registered",
                 "gpu": gpu,
                 "numa_id": numa_id,
+                "cpu_numa_id": numa_id if cpu_node is None else cpu_node,
+                "cpus": sorted(os.sched_getaffinity(0)),
                 "registered_segments": len(pool._registered),
                 "registered_bytes": manifest.registered_bytes,
                 "device": torch.cuda.get_device_name(0),
@@ -192,6 +195,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefill-gpu", default="0", help="Physical GPU id/UUID")
     parser.add_argument("--decode-gpu", default="1", help="Physical GPU id/UUID")
+    parser.add_argument("--prefill-cpu-numa-node", type=int, help="CPU node; default: P GPU node")
+    parser.add_argument("--decode-cpu-numa-node", type=int, help="CPU node; default: D GPU node")
     parser.add_argument("--numa-nodes", help="OS node ids; default: all discovered host nodes")
     parser.add_argument("--layers", type=int, default=32)
     parser.add_argument("--kv-heads", type=int, default=8)
@@ -200,6 +205,11 @@ def main(argv=None):
     parser.add_argument("--iterations", type=int, default=20)
     parser.add_argument("--timeout", type=float, default=60)
     args = parser.parse_args(argv)
+    if any(
+        node is not None and node < 0
+        for node in (args.prefill_cpu_numa_node, args.decode_cpu_numa_node)
+    ):
+        parser.error("CPU NUMA nodes must be nonnegative")
     if (
         any(
             v < 1
@@ -217,6 +227,7 @@ def main(argv=None):
 
     gpus = [args.prefill_gpu, args.decode_gpu]
     mapping = gpu_numa_nodes(gpus)
+    cpu_nodes = dict(zip(gpus, (args.prefill_cpu_numa_node, args.decode_cpu_numa_node)))
     nodes = host_numa_nodes(override=args.numa_nodes)
     if any(mapping[g] not in nodes for g in gpus):
         parser.error("test NUMA inventory must contain both GPUs' NUMA nodes")
@@ -257,6 +268,7 @@ def main(argv=None):
                     asdict(layout),
                     gpu,
                     mapping[gpu],
+                    cpu_nodes[gpu],
                     writer,
                     child,
                     args.iterations,
@@ -272,6 +284,7 @@ def main(argv=None):
                     "host_id": manifest.host_id,
                     "pool": manifest.name,
                     "nodes": nodes,
+                    "numa_residency_verified": True,
                     "registrations": registrations,
                 }
             ),

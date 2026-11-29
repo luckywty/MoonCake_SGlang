@@ -29,6 +29,9 @@ CLUSTER_FLAGS = {
     "--num-decode-workers",
     "--prefill-gpus",
     "--decode-gpus",
+    "--prefill-cpu-numa-nodes",
+    "--decode-cpu-numa-nodes",
+    "--pd-shared-dram-numa-nodes",
     "--base-control-port",
     "--base-mooncake-port",
     "--base-dram-port",
@@ -54,6 +57,12 @@ def parser():
     p.add_argument("--decode-gpus", nargs="+")
     p.add_argument("--prefill-numa-nodes", nargs="+")
     p.add_argument("--decode-numa-nodes", nargs="+")
+    p.add_argument(
+        "--prefill-cpu-numa-nodes", nargs="+", help="CPU nodes, separate from GPU NUMA identity"
+    )
+    p.add_argument(
+        "--decode-cpu-numa-nodes", nargs="+", help="CPU nodes, separate from GPU NUMA identity"
+    )
     p.add_argument("--prefill-rdma-devices", nargs="+")
     p.add_argument("--decode-rdma-devices", nargs="+")
     p.add_argument("--base-control-port", type=int, default=1919)
@@ -66,6 +75,10 @@ def parser():
     p.add_argument("--pd-dram-cache-mode", choices=("private", "shared_shm"), default="private")
     p.add_argument(
         "--pd-shared-dram-numa-bytes", help="JSON per-node budgets within host-wide cache bytes"
+    )
+    p.add_argument(
+        "--pd-shared-dram-numa-nodes",
+        help="History nodes, independent of relay; also MINISGL_SHARED_DRAM_NUMA_NODES",
     )
     p.add_argument(
         "--gpu-numa-map", help="JSON GPU-id to OS NUMA-node map; also MINISGL_GPU_NUMA_MAP"
@@ -119,9 +132,16 @@ def prepare_shared_history(args, specs, config):
     from .numa import host_numa_nodes
     from .shared_dram_pool import build_shared_manifest
 
-    nodes = host_numa_nodes(override=args.pd_shm_numa_nodes)
+    history_nodes = getattr(args, "pd_shared_dram_numa_nodes", None)
+    if history_nodes is None:
+        history_nodes = os.environ.get("MINISGL_SHARED_DRAM_NUMA_NODES")
+    # Preserve legacy inventory overrides unless history has its own inventory.
+    nodes = host_numa_nodes(
+        override=history_nodes if history_nodes is not None else args.pd_shm_numa_nodes
+    )
     if (
-        args.pd_shm_numa_nodes is None
+        history_nodes is None
+        and args.pd_shm_numa_nodes is None
         and "MINISGL_NUMA_NODES" not in os.environ
         and (args.gpu_numa_map or "MINISGL_GPU_NUMA_MAP" in os.environ)
     ):
@@ -206,6 +226,8 @@ def worker_command(spec, args, worker_args):
         if spec.rdma_device:
             command += ["--pd-mooncake-device", spec.rdma_device]
     command += ["--pd-numa-id", str(spec.numa_id), "--pd-host-id", spec.host_id]
+    if spec.cpu_numa_node is not None:
+        command += ["--pd-cpu-numa-id", str(spec.cpu_numa_node)]
     if getattr(args, "pd_dram_cache_mode", "private") == "shared_shm":
         command += [
             "--pd-dram-cache-mode",
@@ -225,17 +247,17 @@ def worker_command(spec, args, worker_args):
             str(args.pd_cross_numa_penalty),
         ]
         # The child applies sched_setaffinity + set_mempolicy before model load.
-    elif (
-        spec.numa_node is not None
-        and getattr(args, "pd_dram_cache_mode", "private") != "shared_shm"
-    ):
+    elif (spec.numa_node is not None or spec.cpu_numa_node is not None) and getattr(
+        args, "pd_dram_cache_mode", "private"
+    ) != "shared_shm":
         numactl = shutil.which("numactl")
         if numactl is None:
             raise ValueError("NUMA placement requires numactl")
+        cpu_node = spec.cpu_numa_node if spec.cpu_numa_node is not None else spec.numa_node
         command = [
             numactl,
-            f"--cpunodebind={spec.numa_node}",
-            f"--membind={spec.numa_node}",
+            f"--cpunodebind={cpu_node}",
+            f"--membind={spec.numa_id}",
             *command,
         ]
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=spec.gpu, MINISGL_WORKER_ID=spec.worker_id)
@@ -431,6 +453,8 @@ def main(argv=None):
     args.dram_remote_enabled = "--pd-dram-remote-pull" in worker_args
     try:
         routing = policy_config(args)
+        if args.pd_shared_dram_numa_nodes is not None and args.pd_dram_cache_mode != "shared_shm":
+            raise ValueError("--pd-shared-dram-numa-nodes requires --pd-dram-cache-mode shared_shm")
         for value in (
             args.timeout,
             args.health_timeout,
@@ -456,6 +480,9 @@ def main(argv=None):
                         args.decode_gpus,
                         args.prefill_numa_nodes,
                         args.decode_numa_nodes,
+                        args.prefill_cpu_numa_nodes,
+                        args.decode_cpu_numa_nodes,
+                        args.pd_shared_dram_numa_nodes,
                         args.prefill_rdma_devices,
                         args.decode_rdma_devices,
                     )
@@ -480,6 +507,7 @@ def main(argv=None):
                 "--pd-advertise-host",
                 "--pd-shm-manifest",
                 "--pd-numa-id",
+                "--pd-cpu-numa-id",
                 "--pd-host-id",
                 "--pd-shared-dram-manifest",
             }

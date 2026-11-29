@@ -144,6 +144,8 @@ def test_host_cache_uses_separate_fixed_native_ports():
         (["--base-control-port", "65534"], ["0", "1"]),
         (["--worker-host", "0.0.0.0"], ["0", "1"]),
         (["--prefill-numa-nodes", "-1"], ["0", "1"]),
+        (["--prefill-cpu-numa-nodes", "-1"], ["0", "1"]),
+        (["--decode-cpu-numa-nodes", "0,1"], ["0", "1"]),
         (["--prefill-rdma-devices", "mlx5_0,mlx5_1"], ["0", "1"]),
     ],
 )
@@ -188,6 +190,66 @@ def test_numa_hca_and_fixed_native_port_are_passed_per_child(monkeypatch):
         assert env["MC_MIN_RPC_PORT"] == env["MC_MAX_RPC_PORT"] == str(spec.mooncake_port)
         assert command[command.index("--pd-mooncake-port") + 1] == str(spec.mooncake_port)
         assert command[command.index("--pd-mooncake-device") + 1] == spec.rdma_device
+
+
+@pytest.mark.parametrize("backend", ["tcp", "shm_dram"])
+def test_cpu_nodes_are_separate_from_gpu_and_memory_nodes(monkeypatch, backend):
+    from minisgl.server.args import parse_args
+
+    args = arguments(
+        "--pd-transfer-backend",
+        backend,
+        "--prefill-cpu-numa-nodes",
+        "0",
+        "--decode-cpu-numa-nodes",
+        "4",
+    )
+    args.shm_manifest_path = "/tmp/relay-test.json"
+    monkeypatch.setattr(launcher.shutil, "which", lambda _: "/usr/bin/numactl")
+    specs = local_plan(args, ["0", "1"], topology={"0": 3, "1": 4})
+    assert [s.numa_id for s in specs] == [3, 4]
+    assert [s.cpu_numa_node for s in specs] == [0, 4]
+    for spec in specs:
+        command, _ = launcher.worker_command(spec, args, [])
+        if backend == "tcp":
+            assert command[:3] == [
+                "/usr/bin/numactl",
+                f"--cpunodebind={spec.cpu_numa_node}",
+                f"--membind={spec.numa_id}",
+            ]
+        parsed, _ = parse_args(
+            command[command.index("-m") + 2 :]
+            + ["--dtype", "float32", "--model-source", "huggingface"]
+        )
+        assert parsed.pd_numa_id == spec.numa_id
+        assert parsed.pd_cpu_numa_id == spec.cpu_numa_node
+
+
+@pytest.mark.parametrize("role,node", [("prefill", "-1"), ("unified", "0")])
+def test_worker_cpu_node_requires_nonnegative_split_role(role, node):
+    from minisgl.server.args import parse_args
+
+    with pytest.raises(SystemExit):
+        parse_args(["--model", "/missing", "--worker-role", role, "--pd-cpu-numa-id", node])
+
+
+def test_split_entry_applies_cpu_override_before_backend_or_engine(monkeypatch):
+    from minisgl.disagg import numa, worker
+
+    args = SimpleNamespace(pd_transfer_backend="shm_dram", pd_numa_id=3, pd_cpu_numa_id=0)
+    validation = Mock()
+    stop = RuntimeError("stop after binding, before CUDA")
+    binding = Mock(side_effect=stop)
+    backend = Mock(side_effect=AssertionError("binding must happen first"))
+    monkeypatch.setattr(worker, "validate_split_config", validation)
+    monkeypatch.setattr(numa, "bind_worker", binding)
+    monkeypatch.setattr(worker, "create_transfer_backend", backend)
+    with pytest.raises(RuntimeError) as error:
+        worker.launch_split_worker(args)
+    assert error.value is stop
+    validation.assert_called_once_with(args)
+    binding.assert_called_once_with(3, cpu_node=0)
+    backend.assert_not_called()
 
 
 def test_bad_tp_is_rejected_before_any_child_is_created(monkeypatch):
