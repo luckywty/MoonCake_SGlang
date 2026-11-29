@@ -224,7 +224,7 @@ async def measure(
     on_first=None,
     transport=http_request,
 ):
-    request_id = uuid4().hex
+    request_id = str(uuid4())
     payload = json.dumps(
         {
             "prompt_token_ids": job.ids,

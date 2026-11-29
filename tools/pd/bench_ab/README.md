@@ -32,6 +32,7 @@ cluster_config、SHM/历史池/路由/组批文档和两个真实预检脚本。
 
 输入是 tokenizer 普通词表中的固定整数 ID，严格控制长度，绕过 chat template/thinking 模式选择。
 两组均为 `temperature=0`、`ignore_eos=True`；包括采样到的 EOS 在内，输出数量必须等于请求值。
+HTTP `request_id` 使用带连字符的小写规范 UUID，与真实 P/D `StartRequest` 校验一致；客户端统一用 `str(uuid4())` 生成。
 
 ## 先运行 smoke
 

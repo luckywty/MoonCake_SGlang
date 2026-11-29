@@ -17,6 +17,7 @@ import threading
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from uuid import UUID
 
 from common import OFFICIAL_SHA, PROTOCOL
 from fastapi import FastAPI, Request
@@ -76,8 +77,8 @@ def validate_request(value, *, max_seq_len, vocab_size):
     ):
         raise ValueError("Require temperature=0, ignore_eos=true, stream=true")
     rid = value.get("request_id")
-    if not isinstance(rid, str) or not 1 <= len(rid) <= 128:
-        raise ValueError("A unique request_id is required")
+    if not isinstance(rid, str) or str(UUID(rid)) != rid:
+        raise ValueError("request_id must be a canonical UUID string")
     return ids, count, rid
 
 

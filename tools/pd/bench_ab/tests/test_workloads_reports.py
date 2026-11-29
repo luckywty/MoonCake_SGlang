@@ -156,7 +156,7 @@ def test_adapter_rejects_unsupported_or_length_changing_requests(change):
         "temperature": 0,
         "ignore_eos": True,
         "stream": True,
-        "request_id": "r",
+        "request_id": "12345678-1234-4234-8234-123456789abc",
     }
     if change == "eos":
         body["ignore_eos"] = False
@@ -170,6 +170,42 @@ def test_adapter_rejects_unsupported_or_length_changing_requests(change):
         body["request_id"] = None
     with pytest.raises(ValueError):
         validate_request(body, max_seq_len=16, vocab_size=100)
+
+
+@pytest.mark.parametrize(
+    "rid,valid",
+    [
+        ("12345678-1234-4234-8234-123456789abc", True),
+        ("00000000-0000-0000-0000-000000000000", True),
+        ("12345678123442348234123456789abc", False),
+        ("12345678-1234-4234-8234-123456789ABC", False),
+        ("{12345678-1234-4234-8234-123456789abc}", False),
+        ("urn:uuid:12345678-1234-4234-8234-123456789abc", False),
+        ("not-a-uuid", False),
+        ("", False),
+        (None, False),
+        (123, False),
+    ],
+)
+def test_adapter_uuid_contract_matches_real_start_request(rid, valid):
+    from minisgl.disagg.control import StartRequest
+
+    body = {
+        "prompt_token_ids": [2, 3],
+        "max_tokens": 3,
+        "temperature": 0,
+        "ignore_eos": True,
+        "stream": True,
+        "request_id": rid,
+    }
+    if valid:
+        assert validate_request(body, max_seq_len=16, vocab_size=100) == ([2, 3], 3, rid)
+        assert StartRequest(rid, 0, (2, 3), 3, True).transfer_id == rid
+    else:
+        with pytest.raises(ValueError):
+            validate_request(body, max_seq_len=16, vocab_size=100)
+        with pytest.raises(ValueError):
+            StartRequest(rid, 0, (2, 3), 3, True)
 
 
 @pytest.mark.parametrize("experiment", ["e1", "e2"])

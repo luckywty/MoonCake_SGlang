@@ -185,6 +185,15 @@ def raw_transport(kind="ok"):
     @asynccontextmanager
     async def transport(url, **kwargs):
         payload = json.loads(kwargs["body"])
+        from minisgl.disagg.control import StartRequest
+
+        StartRequest(
+            payload["request_id"],
+            0,
+            tuple(payload["prompt_token_ids"]),
+            payload["max_tokens"],
+            payload["ignore_eos"],
+        )
         events = []
         for i in range(3 if kind != "short" else 1):
             item = {
@@ -203,6 +212,26 @@ def raw_transport(kind="ok"):
         yield Reply(events)
 
     return transport
+
+
+@pytest.mark.parametrize("group", ["a", "b"])
+def test_measured_request_ids_pass_the_real_pd_protocol(group):
+    from minisgl.disagg.protocol import check_transfer_id
+
+    result = asyncio.run(
+        measure(
+            "http://mock",
+            Job("protocol-contract", [1, 2], 3),
+            group=group,
+            experiment="e0",
+            level="greedy",
+            phase="gate",
+            origin=0,
+            transport=raw_transport(),
+        )
+    )
+    assert result["ok"], result.get("error")
+    check_transfer_id(result["request_id"])
 
 
 def test_measure_uses_every_real_id_and_includes_first_decode_gap(monkeypatch):

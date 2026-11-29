@@ -31,6 +31,9 @@ class Backend:
         return {"status": "ready", "active_requests": 0}
 
     async def stream(self, ids, count, rid):
+        from minisgl.disagg.control import StartRequest
+
+        StartRequest(rid, 0, tuple(ids), count, True)
         self.calls.append(rid)
         completed = False
         try:
@@ -68,11 +71,11 @@ def serve(app):
         assert not thread.is_alive()
 
 
-def app_for(backend):
+def app_for(backend, kind="unified"):
     return token_app(
         backend,
         SimpleNamespace(
-            kind="unified",
+            kind=kind,
             source_sha=OFFICIAL_SHA,
             repo="/mock/official",
             model_path="/mock/model",
@@ -127,7 +130,7 @@ def test_actual_downstream_disconnect_closes_mock_backend_iterator():
                     "temperature": 0,
                     "ignore_eos": True,
                     "stream": True,
-                    "request_id": "cancel-one",
+                    "request_id": "12345678-1234-4234-8234-123456789abc",
                 }
             ).encode()
             async with http_request(
@@ -143,5 +146,34 @@ def test_actual_downstream_disconnect_closes_mock_backend_iterator():
             while not backend.cancelled.is_set() and time.monotonic() < deadline:
                 await asyncio.sleep(0.01)
             assert backend.cancelled.is_set()
+
+        asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["unified", "pd"])
+@pytest.mark.parametrize(
+    "rid", ["12345678123442348234123456789abc", "12345678-1234-4234-8234-123456789ABC"]
+)
+def test_http_rejects_noncanonical_uuid_before_calling_backend(kind, rid):
+    backend = Backend()
+    with serve(app_for(backend, kind)) as url:
+
+        async def run():
+            body = json.dumps(
+                {
+                    "prompt_token_ids": [1],
+                    "max_tokens": 3,
+                    "temperature": 0,
+                    "ignore_eos": True,
+                    "stream": True,
+                    "request_id": rid,
+                }
+            ).encode()
+            async with http_request(
+                url + "/v1/chat/completions", method="POST", body=body
+            ) as response:
+                assert response.status == 400
+                assert "canonical UUID" in (await response.body()).decode()
+            assert backend.calls == []
 
         asyncio.run(run())
