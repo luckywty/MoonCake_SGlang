@@ -1,6 +1,11 @@
 # 官方 Mini-SGLang 与共享 KV P/D 的实机 A/B
 
-新服务器（EPYC 7543、两张 24 GiB 4090、GPU NUMA 2/0）的实测配置与
+当前双卡 48 GiB 4090 / Qwen3-8B 入口为 `run_4090_48g.py`，见
+[48 GiB 服务器实验设计](SERVER_4090_48G.md)：GPU NUMA 3/4、CPU NUMA 3/7，
+E1 8 GiB/卡、48 个前缀、并发 4/8/12；共享池 32 GiB、内部复制块 128 页。
+D 所在的 GPU NUMA 4 没有允许的 CPU，不能将 D CPU 也绑定到 4。
+
+此前 24 GiB 服务器（EPYC 7543、GPU NUMA 2/0）的实测配置与
 `run_4090_24g.py` 冒烟/摸底/主档入口见 [新服务器实验设计](SERVER_4090_24G.md)。
 该入口现在默认使用 Qwen3-4B 参数档位（E1 4 GiB/卡、24 个前缀，E2 12 路背景）；
 内部复制块为 64 页，固定 GPU staging 576 MiB/卡，仍异步提交整请求。
