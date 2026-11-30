@@ -66,6 +66,7 @@ class Config:
     pd_handoff_backoff_ms: float = 10.0
     pd_handoff_queue_size: int | None = None
     pd_stream_workers: int | None = None
+    pd_dram_batch_pages: int = 8
     max_running_requests: int = 64
     max_seq_len: int = 9216
     max_prefill_length: int = 8192
@@ -147,6 +148,8 @@ class Config:
             not math.isfinite(v) or v <= 0 for v in budgets
         ):
             raise ValueError("Invalid CPU worker count, budget or timeout")
+        if config.pd_dram_batch_pages < 1:
+            raise ValueError("pd-dram-batch-pages must be positive")
         if config.page_size != 16 or config.max_running_requests < 16:
             raise ValueError(
                 "Use page-size=16 and at least 16 request rows for the specified sweep"
@@ -203,6 +206,12 @@ def add_arguments(parser):
     parser.add_argument("--pd-handoff-backoff-ms", type=float, default=10.0)
     parser.add_argument("--pd-handoff-queue-size", type=int)
     parser.add_argument("--pd-stream-workers", type=int)
+    parser.add_argument(
+        "--pd-dram-batch-pages",
+        type=int,
+        default=8,
+        help="Pages per internal DRAM copy block; handoff still submits the whole request",
+    )
     parser.add_argument("--max-running-requests", type=int, default=64)
     parser.add_argument("--max-seq-len", type=int, default=9216)
     parser.add_argument("--max-prefill-length", type=int, default=8192)
@@ -366,6 +375,7 @@ def resource_plan(config, geometry, topology, profile):
     # Use the actual production planning code, without loading weights/CUDA or creating SHM.
     sys.path.insert(0, str(config.project_repo / "python"))
     from minisgl.disagg.cluster_config import shm_staging_plan
+    from minisgl.disagg.dram_protocol import DramConfig
     from minisgl.disagg.shared_dram_pool import build_shared_manifest
     from minisgl.disagg.shm_relay_pool import build_manifest
 
@@ -417,6 +427,9 @@ def resource_plan(config, geometry, topology, profile):
         secret="0" * 32,
     )
     relay_bytes = relay.registered_bytes if config.b_transfer_mode == "shm_dram" else 0
+    dram = DramConfig(
+        capacity_bytes=int(config.dram_gib * GIB), batch_pages=config.pd_dram_batch_pages
+    )
     return {
         "profile": profile,
         "num_pages": pages,
@@ -432,6 +445,8 @@ def resource_plan(config, geometry, topology, profile):
         "b_transfer_mode": config.b_transfer_mode,
         "relay_nodes": nodes,
         "page_bytes": page_bytes,
+        "dram_batch_pages": dram.batch_pages,
+        "dram_staging_bytes_per_gpu": dram.gpu_staging_bytes(page_bytes),
     }
 
 
@@ -704,6 +719,8 @@ class ServerRunner:
                 ",".join(map(str, topo["history_nodes"])),
                 "--pd-dram-cache-bytes",
                 str(plan["history_budget_bytes"]),
+                "--pd-dram-batch-pages",
+                str(c.pd_dram_batch_pages),
                 "--pd-max-transfer-bytes",
                 str(plan["max_transfer_bytes"]),
                 "--pd-max-registered-bytes",

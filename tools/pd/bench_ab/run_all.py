@@ -48,6 +48,7 @@ async def execute(args):
         "config": asdict(config),
         "workload": asdict(load),
         "hardware_profile": getattr(args, "hardware_profile", None),
+        "model_profile": getattr(args, "model_profile", None),
         "profile_stage": getattr(args, "stage", None),
         "groups": groups,
         "experiments": experiments,

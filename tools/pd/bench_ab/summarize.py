@@ -204,6 +204,16 @@ def write_report(root):
         "| 实验/档位/流 | 组 | 成功/总数 | TTFT P50/P95/P99 ms | TPOT P50/P95/P99 ms | ITL max ms | E2E P50/P95 ms | req/s | 输出 tok/s | 窗口输出 tok/s |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
+    if manifest.get("model_profile"):
+        geometry = manifest.get("geometry", {})
+        kv_bytes = geometry.get("bytes_per_token")
+        kv_label = f"{kv_bytes / 1024:.2f} KiB/token" if kv_bytes is not None else "unknown"
+        model_path = manifest.get("config", {}).get("model_path", "unknown")
+        block_pages = manifest.get("config", {}).get("pd_dram_batch_pages", "unknown")
+        lines.insert(
+            4,
+            f"模型参数档位：{manifest['model_profile']}；模型目录：{model_path}；实际 BF16 KV：{kv_label}；内部复制块：{block_pages} 页。",
+        )
 
     def number(value):
         return "n/a" if value is None else f"{value:.2f}"
