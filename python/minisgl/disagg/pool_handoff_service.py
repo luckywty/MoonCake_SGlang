@@ -328,10 +328,12 @@ class PoolHandoffServiceMixin:
                 }
             )
 
-    def _pool_progress(self):
+    def _pool_progress(self, *, compute_pending=False):
         for ctx in list(self.contexts.values()):
             if not hasattr(ctx, "pool_future") or ctx.session.cancelled.is_set():
                 continue
+            if compute_pending and ctx.phase in ("pool_hash", "pool_allocating", "pool_row"):
+                continue  # New P rows/requests remain owned by the outer service step.
             try:
                 self._pool_progress_context(ctx)
             except TransferBackendUnavailable:

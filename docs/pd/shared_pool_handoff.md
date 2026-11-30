@@ -42,10 +42,27 @@ P 为采样 logits 仍需计算最后至少一个 token；整页缓存命中不�
 按 transfer_id 归属；不进入前缀哈希目录和 lookup 快照。只搬运有效 token 的紧凑
 全层 KV。尾段也经过两个 CUDA Event 屏障，D 安装完成后立即归还。
 
-`PoolCopyTask` 复用现有有界 GPU page buffers/events，按 `--pd-dram-batch-pages`
-组批。整页 gather/scatter 通过一次跨层 `index_select/index_copy_` 处理一个 batch；
-每个 SHM 页仍各有独立头和 payload，H2D/D2H 对这些 payload 分别提交。
-这里只把页和层的 gather/scatter 合批，不声称所有 NUMA 槽位能合并成一次 DMA。
+`PoolCopyTask.progress()` 一次将整请求交给每个 Worker 的单线程提交器，复用
+现有有界 GPU page buffers/events。提交器按 `--pd-dram-batch-pages` 分块，
+在专用 CUDA stream 上连续提交所有块，并按流顺序复用 staging；不再每搬
+8 页就等待一次 Decode/Prefill 循环。8K、512 页的任务在有空槽且提交/事件已完成时，
+只需两次 progress（提交、完成确认）；排队或 DMA 未完成时可继续非阻塞 query，
+轮数不再随页数增长。整条 P→D 链路仍包含必要的目录 RPC 和 token-table 屏障。
+
+依赖 event 在服务线程创建任务时、提交后续计算之前记录（即使 staging 暂满）；提交线程只 wait 此 event，
+避免意外等待下一条长 Prefill。一次任务的末尾只记录一个完成 event，部分提交
+失败或取消也必须等该 event 后才归还 staging/页引用；事件无法确认时仍退休 Worker。
+不为每条 8K 请求额外分配 1.125 GiB staging，24 GiB 卡继续使用现有空间预算。
+
+整页通过跨层 `index_select/index_copy_` 合批，尾页也一次处理所有层。
+连续 NUMA 槽位使用 `cudaMemcpy2DAsync` 合并 DMA，跳过各槽独立的 256-byte
+头部；分散槽位按连续物理 run 拷贝，最坏仍可能一页一个 run，不跨越未持有的槽位。
+元数据 generation/state 检查仍为逐页，数据提交不再有 pages×layers 的 Python 循环。
+
+新模式在等待 GPU forward 完成时以约 0.5 ms 间隔 query，并推进已完成交接的
+目录 RPC、描述符、adoption 和 D 安装；保持服务线程唯一修改调度器，取消不在
+当前计算结束前释放该批次的页。旧模式保留原计算等待方式。Decode 本身仍需等本步
+采样结果才提交下一步，本改动没有实现官方 overlap scheduler。
 
 D 的预算由实际锁定的 GPU Radix 前缀计算。busy 发生在 reader claim 之前，因而
 重试不会重复加载 KV。每次准入使用独立 multiplex attempt_id；原 transfer_id
@@ -131,6 +148,12 @@ python tools/pd/bench_ab/run_all.py \
 | `t_d_h2d_install` | D 成功预留至 Barrier 2 就绪；含目录 claim、批量 H2D 和 token table 安装 |
 | `t_d_step2` | 安装完成、进入 Decode 队列至第 2 个输出 token 算出 |
 
+TCP 控制连接启用 TCP_NODELAY；生产 multiplex 输出使用 socketpair 通知唤醒，
+替代每条消息的固定 5 ms 轮询。准入也可在等待当前 forward 的期间被处理。
+`pd_admission` 结构化日志按 request_id 记录 attempts、busy、rpc_s、backoff_s、
+queue_s，用于区分“0.5 QPS 首个 ITL 尖刺”来自 busy 重试还是 RPC/安装等待。
+汇总中的 t_proxy_d_queue 仍保留原定义，不把有成功回执的 RPC 耗时记为零。
+
 已完成阶段也保留在失败请求中，分阶段样本数写入 CSV；未执行阶段为空，不补零。
 单输出 token 或首 token EOS 的请求不启动 D。客户端背压、网络、目录释放等
 阶段间开销不完全包含在五段内，因此它们不保证恰好相加等于 E2E。
@@ -145,5 +168,6 @@ CPU 回归：
 
 测试使用真实共享段/目录、CPU 参考 Attention 和生产直连/复用控制连接，覆盖
 16 对齐及尾页、DRAM 命中无重复 D2H、D Radix 跳过、busy 重试、超时/取消、
-延迟 Event 屏障、15,000 页目录和流线程池隔离。GPU 吞吐与真实 CUDA/NUMA
+延迟 Event 屏障、4K/8K 整请求提交、BF16 位级往返、二维 DMA 的头部保护、
+长计算期间提交/退休与取消保护、15,000 页目录和流线程池隔离。GPU 吞吐与真实 CUDA/NUMA
 性能仍需上述实机 E0/E1/E2 验证，CPU Event 门禁不代替 GPU 验收。

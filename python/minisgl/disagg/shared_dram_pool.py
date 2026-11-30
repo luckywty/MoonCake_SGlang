@@ -6,17 +6,49 @@ headers; Workers only access payloads while holding write grants/read leases.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import mmap
 import os
 import re
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 
 from .numa import host_id
-from .shm_relay_pool import SharedRelayPool, align
+from .shm_relay_pool import ALIGNMENT, SharedRelayPool, align
 
 FREE, STAGED, READY, QUARANTINED = range(4)
 SHARED_DRAM_VERSION = 1
+
+
+@lru_cache(maxsize=1)
+def _cuda_copy_runtime():
+    import torch
+
+    # Resolve through the runtime already linked by this PyTorch build, rather
+    # than loading a potentially different CUDA version from LD_LIBRARY_PATH.
+    runtime = ctypes.CDLL(torch._C.__file__)
+    copy = runtime.cudaMemcpy2DAsync
+    # cuda_runtime_api.h: dst, dpitch, src, spitch, width, height, kind, stream.
+    copy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    copy.restype = ctypes.c_int
+    return runtime, copy
+
+
+def _cuda_memcpy2d(dst, dpitch, src, spitch, width, height, kind, stream):
+    _, copy = _cuda_copy_runtime()
+    status = copy(dst, dpitch, src, spitch, width, height, kind, stream)
+    if status:
+        raise RuntimeError(f"cudaMemcpy2DAsync failed with CUDA error {status}")
 
 
 @dataclass(frozen=True)
@@ -160,6 +192,48 @@ class SharedDramPool(SharedRelayPool):
         if (generation, state) != (page.generation, expected):
             raise ValueError("shared history slot generation/state changed before DMA")
         return self.tensor(page.numa_id, page.slot_id, self.manifest.page_bytes)
+
+    def copy_pages(self, node, slot, stage, *, write, stream=None):
+        """Copy adjacent full payloads in one operation, preserving slot headers.
+
+        GPU staging is contiguous; SHM rows have a 256-byte header/padding gap.
+        CUDA uses registered SHM and cudaMemcpy2DAsync on the caller's stream.
+        The CPU implementation exercises exactly the same strided payload view.
+        Ownership and generation checks belong to the task holding the grants.
+        """
+        import torch
+
+        width = self.manifest.page_bytes
+        if (
+            stage.dtype != torch.uint8
+            or stage.ndim != 2
+            or not stage.is_contiguous()
+            or stage.shape[1] != width
+            or stage.shape[0] < 1
+        ):
+            raise ValueError("invalid contiguous full-page staging batch")
+        count = stage.shape[0]
+        offset = self.offset(node, slot)
+        self.offset(node, slot + count - 1)  # Validate the entire physical run.
+        pitch = self.manifest.stride
+        host = torch.frombuffer(
+            self.regions[node],
+            dtype=torch.uint8,
+            count=(count - 1) * pitch + width,
+            offset=offset + ALIGNMENT,
+        ).as_strided((count, width), (pitch, 1))
+        if stage.device.type == "cuda":
+            if stream is None or not self._registered:
+                raise ValueError("shared-pool DMA requires registered memory and a CUDA stream")
+            if write:
+                args = host.data_ptr(), pitch, stage.data_ptr(), width, width, count, 2
+            else:
+                args = stage.data_ptr(), width, host.data_ptr(), pitch, width, count, 1
+            _cuda_memcpy2d(*args, stream.cuda_stream)
+        elif stage.device.type == "cpu":
+            host.copy_(stage) if write else stage.copy_(host)
+        else:
+            raise ValueError("unsupported shared-pool staging device")
 
 
 @dataclass(frozen=True)

@@ -92,6 +92,10 @@ class Channel:
         self.socket = sock
         self.timeout = timeout
         self.cancel = cancel
+        if getattr(sock, "family", None) in (socket.AF_INET, socket.AF_INET6):
+            # Tiny admission/token frames must not wait for Nagle/delayed ACK.
+            # AF_UNIX directory sockets and in-memory test channels are unchanged.
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
     def send(self, message: dict) -> None:
         payload = json.dumps(message, separators=(",", ":"), allow_nan=False).encode()

@@ -236,10 +236,8 @@ class MHAKVCache(BaseKVCachePool):
         ):
             raise ValueError("invalid preallocated host-cache export")
         typed = destination.view(self.dtype).view(shape)
-        for layer in range(self.num_layers):
-            torch.index_select(
-                self._kv_buffer[:, layer].flatten(1, 2), 1, indices, out=typed[layer]
-            )
+        packed = self._kv_buffer.flatten(2, 3).index_select(2, indices)
+        typed.copy_(packed.permute(1, 0, 2, 3, 4))
 
     @torch.inference_mode()
     def import_page_from(self, source: torch.Tensor, indices: torch.Tensor) -> None:
@@ -256,8 +254,7 @@ class MHAKVCache(BaseKVCachePool):
         ):
             raise ValueError("invalid preallocated host-cache import")
         typed = source.view(self.dtype).view(shape)
-        for layer in range(self.num_layers):
-            self._kv_buffer[:, layer].flatten(1, 2).index_copy_(1, indices, typed[layer])
+        self._kv_buffer.flatten(2, 3).index_copy_(2, indices, typed.permute(1, 0, 2, 3, 4))
 
     @torch.inference_mode()
     def export_tensor(self, slots: torch.Tensor, *, num_pool_pages: int) -> torch.Tensor:

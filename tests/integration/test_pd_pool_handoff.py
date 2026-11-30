@@ -169,7 +169,8 @@ def test_shared_prefix_reused_without_d2h_and_d_radix_skips_install(cpu_radix_co
         assert directory.health()["handoff_reserved_pages"] == 0
 
 
-def test_busy_queue_then_success_keeps_same_descriptor():
+def test_busy_queue_then_success_keeps_same_descriptor(caplog):
+    caplog.set_level("INFO", logger="minisgl.disagg.pool_handoff_client")
     with pool_cluster() as (p, d, (_, _, _, directory, _)):
         stream, pc, attempts, metrics = run_stream(p, d, (1, 2, 3, 4, 5), busy=3)
         try:
@@ -182,6 +183,12 @@ def test_busy_queue_then_success_keeps_same_descriptor():
             pc.close()
         until(lambda: not p.contexts and not d.contexts, step=lambda: (p.step(), d.step()))
         assert not directory.handoffs
+        log = next(r.message for r in caplog.records if r.message.startswith("pd_admission "))
+        diagnostic = json.loads(log.split(" ", 1)[1])
+        assert diagnostic["attempts"] == 4 and diagnostic["busy"] == 3
+        assert diagnostic["backoff_s"] >= 0.003
+        assert diagnostic["rpc_s"] >= 0
+        assert diagnostic["queue_s"] >= diagnostic["backoff_s"]
 
 
 @pytest.mark.parametrize("failure", ["timeout", "cancel", "close"])
@@ -588,3 +595,111 @@ def test_two_lost_adoption_receipts_replay_before_final_release(monkeypatch):
             proxy.close(drained=True)
             pc.close()
         until(lambda: not p.contexts, step=p.step)
+
+
+def test_publishes_and_retires_handoff_while_next_prefill_is_still_running():
+    """A held compute fence must not starve an earlier copy/commit/adoption."""
+    with pool_cluster() as (p, d, (manifest, _, _, directory, _)):
+        copied, compute_done = threading.Event(), threading.Event()
+        p.dram_controller.events["write"] = [
+            type("CopyEvent", (), {"query": lambda _: copied.is_set()})() for _ in range(2)
+        ]
+        channel = ServiceChannel(p, (p, d))
+        request = StartRequest(str(uuid4()), 0, tuple(range(17)), 4, True)
+        channel.send({"op": "prefill_to_shared_pool", "request": request.to_object()})
+        until(lambda: any(c.phase == "pool_writing" for c in p.contexts.values()), step=p.step)
+        p.step()
+        ctx = p.contexts[channel.session]
+        ctx.pool_task.future.result(timeout=3)
+        assert channel.session.outbox.empty()
+        failures = []
+
+        class LongPrefill:
+            def query(self):
+                return compute_done.is_set()
+
+            def synchronize(self):
+                raise AssertionError("shared-pool compute must use cooperative event queries")
+
+        def wait_for_compute():
+            try:
+                with torch.inference_mode(), p.s.execution():
+                    p._wait_compute(LongPrefill())
+            except BaseException as exc:
+                failures.append(exc)
+
+        thread = threading.Thread(target=wait_for_compute)
+        proxy = SharedDramClient(manifest, domain_id=p.shared_spec.domain_id)
+        thread.start()
+        try:
+            copied.set()
+            message = channel.session.outbox.get(timeout=2)
+            assert message["status"] == "pool_handoff" and not compute_done.is_set()
+            descriptor = HandoffDescriptor.from_object(message["descriptor"])
+            proxy.call("handoff_adopt", handoff_pin_token=descriptor.handoff_pin_token)
+            channel.send({"op": "handoff_adopted", "transfer_id": request.transfer_id})
+            assert channel.session.outbox.get(timeout=2)["status"] == "retired"
+            assert not compute_done.is_set() and not p.contexts
+            proxy.call("handoff_release", handoff_pin_token=descriptor.handoff_pin_token)
+            assert not directory.handoffs
+        finally:
+            copied.set()
+            compute_done.set()
+            thread.join(3)
+            assert not thread.is_alive()
+            channel.close()
+            proxy.close(drained=True)
+        assert not failures, failures
+
+
+def test_compute_poll_records_cancel_without_freeing_current_gpu_batch():
+    with pool_cluster() as (p, d, _):
+        stream, pc, _, _ = run_stream(p, d, tuple(range(17)), count=12)
+        compute_done = threading.Event()
+        failures = []
+        thread = None
+        try:
+            next(stream)
+            next(stream)  # D is installed and still owns a live Decode row.
+            ctx = next(c for c in d.contexts.values() if c.phase == "decode")
+            free_rows = d.s.table_manager.available_size
+
+            class HeldDecode:
+                def query(self):
+                    return compute_done.is_set()
+
+            def wait_for_compute():
+                try:
+                    with torch.inference_mode(), d.s.execution():
+                        d._wait_compute(HeldDecode())
+                except BaseException as exc:
+                    failures.append(exc)
+
+            thread = threading.Thread(target=wait_for_compute)
+            thread.start()
+            d.submit(ctx.session, {"op": "cancel", "transfer_id": ctx.request.transfer_id})
+            assert ctx.session.cancelled.wait(2)
+            assert ctx.session in d.contexts and ctx.req is not None
+            assert d.s.table_manager.available_size == free_rows
+            compute_done.set()
+            thread.join(3)
+            assert not thread.is_alive() and not failures
+        finally:
+            compute_done.set()
+            if thread is not None:
+                thread.join(3)
+            stream.close()
+            pc.close()
+        until(lambda: not p.contexts and not d.contexts, step=lambda: (p.step(), d.step()))
+
+
+def test_control_channel_disables_nagle_without_touching_unix_sockets():
+    from minisgl.disagg.control import Channel
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+        Channel(tcp, 1)
+        assert tcp.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
+    left, right = socket.socketpair()
+    with left, right:
+        Channel(left, 1).send({"op": "unix-still-works"})
+        assert Channel(right, 1).receive() == {"op": "unix-still-works"}

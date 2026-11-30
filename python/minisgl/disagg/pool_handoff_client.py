@@ -1,5 +1,7 @@
 """Proxy-owned, bounded admission waiting AFTER Prefill publishes its descriptor."""
 
+import json
+import logging
 import time
 from pathlib import Path
 from threading import Event
@@ -58,6 +60,8 @@ def stream_shared_pool(
     descriptor = d = None
     queued = False
     started = None
+    attempts = busy = 0
+    rpc_time = backoff_time = 0.0
     try:
         p.send({"op": "prefill_to_shared_pool", "request": request.to_object()})
         descriptor = HandoffDescriptor.from_object(response(p, "pool_handoff")["descriptor"])
@@ -90,10 +94,18 @@ def stream_shared_pool(
             if remaining <= 0:
                 raise TimeoutError("shared-pool decode admission queue timed out")
             try:
+                attempts += 1
+                rpc_started = time.monotonic()
                 d = admit(descriptor, remaining)
                 break
             except RemoteCapacityError:
+                busy += 1
+            finally:
+                rpc_time += time.monotonic() - rpc_started
+            wait_started = time.monotonic()
+            if busy:
                 cancelled.wait(min(backoff, max(0, deadline - time.monotonic())))
+                backoff_time += time.monotonic() - wait_started
         metrics["t_proxy_d_queue"] = time.monotonic() - started
         started = None
         queue_slots.release()
@@ -124,6 +136,20 @@ def stream_shared_pool(
     finally:
         if started is not None:
             metrics["t_proxy_d_queue"] = time.monotonic() - started
+        if attempts:
+            logging.getLogger(__name__).info(
+                "pd_admission %s",
+                json.dumps(
+                    {
+                        "request_id": request.transfer_id,
+                        "attempts": attempts,
+                        "busy": busy,
+                        "rpc_s": rpc_time,
+                        "backoff_s": backoff_time,
+                        "queue_s": metrics.get("t_proxy_d_queue"),
+                    }
+                ),
+            )
         if queued:
             queue_slots.release()
         try:

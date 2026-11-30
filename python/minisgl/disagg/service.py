@@ -43,6 +43,7 @@ class Session:
     request_id: str | None = None
     cancelled: threading.Event = field(default_factory=threading.Event)
     done: threading.Event = field(default_factory=threading.Event)
+    wakeup: object = None
 
     def __post_init__(self):
         self.outbox = queue.Queue(self.output_limit)
@@ -54,6 +55,8 @@ class Session:
             self.cancelled.set()  # a slow reader only cancels its own request
         if final:
             self.done.set()
+        if self.wakeup is not None:
+            self.wakeup()
 
     def check_cancel(self):
         if self.cancelled.is_set():
@@ -773,7 +776,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
             finally:
                 s.engine.kv_cache.layer_ready = None
             # One batch-tail sampling fence; no transfer or packing wait here.
-            output.copy_done_event.synchronize()
+            self._wait_compute(output.copy_done_event)
             measured = (time.monotonic() - compute_started) * 1000 / max(1, new_tokens)
             self.prefill_ms_per_token = (
                 measured
@@ -999,7 +1002,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
         self.stats["max_decode_batch"] = max(self.stats["max_decode_batch"], batch.size)
         try:
             output = self.s._forward(self._prepare(batch))
-            output.copy_done_event.synchronize()
+            self._wait_compute(output.copy_done_event)
             for i, req in enumerate(batch.reqs):
                 ctx = self.by_uid[req.uid]
                 req.append_host(output.next_tokens_cpu[i : i + 1])
@@ -1033,7 +1036,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
                 if ctx is not None:
                     self._fail(ctx.session, exc)
 
-    def step(self):
+    def _drain_commands(self):
         for _ in range(64):
             try:
                 session, message = self.commands.get_nowait()
@@ -1045,6 +1048,22 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
                 raise
             except Exception as exc:
                 self._fail(session, exc)
+
+    def _wait_compute(self, event):
+        if not self.pool_handoff or not hasattr(event, "query"):
+            event.synchronize()  # Existing modes and CPU reference events.
+            return
+        # Keep one scheduler owner. While a forward is in flight, service only
+        # handoff/control progress; never launch another forward or free a
+        # cancelled request which that in-flight batch may still be using.
+        while not event.query():
+            self._drain_commands()
+            self._pool_progress(compute_pending=True)
+            time.sleep(0.0005)
+        self._pool_progress(compute_pending=True)
+
+    def step(self):
+        self._drain_commands()
         self._progress()
         if self.is_prefill:
             self._prefill()

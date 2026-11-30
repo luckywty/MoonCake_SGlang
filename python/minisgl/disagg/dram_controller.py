@@ -92,6 +92,7 @@ class DramController:
         self.free = {kind: list(range(config.staging_slots)) for kind in ("write", "read")}
         self.pending = []
         self.hash_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pd-dram-hash")
+        self.handoff_executor = None  # Created only by shared_pool_handoff.
         self.hash_capacity = scheduler.table_manager._max_running_reqs
         self.hash_slots = BoundedSemaphore(self.hash_capacity)
         self.stats = {
@@ -266,4 +267,6 @@ class DramController:
     def close(self):
         if self.pending:
             raise TransferBackendUnavailable("DRAM copies are still consuming KV pages")
+        if self.handoff_executor is not None:
+            self.handoff_executor.shutdown(wait=True)
         self.hash_executor.shutdown(wait=True, cancel_futures=True)

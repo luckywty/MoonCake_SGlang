@@ -2,6 +2,7 @@
 
 import queue
 import select
+import socket
 import time
 from collections import OrderedDict
 
@@ -23,6 +24,17 @@ def serve_multiplex(service, sock, channel, handshake, stopping):
         {"status": "multiplex", "version": MUX_VERSION, "request_id": handshake["request_id"]}
     )
     sessions, activity, recent = {}, {}, OrderedDict()
+    wake_read = wake_write = None
+    if isinstance(sock, socket.socket):
+        wake_read, wake_write = socket.socketpair()
+        wake_read.setblocking(False)
+        wake_write.setblocking(False)
+
+    def wakeup():
+        try:
+            wake_write.send(b"x")
+        except (BlockingIOError, OSError):
+            pass  # A full socket is already readable; closure races are harmless.
 
     def retire(request_id):
         sessions.pop(request_id, None)
@@ -33,31 +45,48 @@ def serve_multiplex(service, sock, channel, handshake, stopping):
 
     try:
         while not stopping.is_set():
+            more_output = False
             for request_id, session in list(sessions.items()):
-                try:
-                    message = session.outbox.get_nowait()
-                except queue.Empty:
-                    if session.done.is_set():
-                        channel.send(envelope(request_id, {"status": "finished"}, terminal=True))
+                # Drain already available frames fairly before sleeping. A wake
+                # can cover several tokens, so consuming only one strands output.
+                for _ in range(32):
+                    try:
+                        message = session.outbox.get_nowait()
+                    except queue.Empty:
+                        break
+                    terminal = session.done.is_set() and session.outbox.empty()
+                    channel.send(envelope(request_id, message, terminal=terminal))
+                    activity[request_id] = time.monotonic()
+                    if terminal:
                         retire(request_id)
-                    elif time.monotonic() - activity[request_id] >= service.timeout:
-                        session.cancelled.set()
-                        session.emit(
-                            {
-                                "status": "error",
-                                "code": "timeout",
-                                "error": "request control deadline expired",
-                            },
-                            final=True,
-                        )
+                        break
+                if request_id not in sessions:
                     continue
-                terminal = session.done.is_set() and session.outbox.empty()
-                channel.send(envelope(request_id, message, terminal=terminal))
-                activity[request_id] = time.monotonic()
-                if terminal:
+                if not session.outbox.empty():
+                    more_output = True
+                elif session.done.is_set():
+                    channel.send(envelope(request_id, {"status": "finished"}, terminal=True))
                     retire(request_id)
-            readable, _, _ = select.select([sock], [], [], 0.005 if sessions else 0.1)
-            if not readable:
+                elif time.monotonic() - activity[request_id] >= service.timeout:
+                    session.cancelled.set()
+                    session.emit(
+                        {
+                            "status": "error",
+                            "code": "timeout",
+                            "error": "request control deadline expired",
+                        },
+                        final=True,
+                    )
+            readers = [sock, wake_read] if wake_read is not None else [sock]
+            idle_timeout = 0.1 if wake_read is not None or not sessions else 0.005
+            readable, _, _ = select.select(readers, [], [], 0 if more_output else idle_timeout)
+            if wake_read is not None and wake_read in readable:
+                try:
+                    while wake_read.recv(4096):
+                        pass
+                except BlockingIOError:
+                    pass
+            if sock not in readable:
                 continue
             request_id, message, terminal = unpack(channel.receive())
             if terminal:
@@ -128,10 +157,17 @@ def serve_multiplex(service, sock, channel, handshake, stopping):
                     )
                     retire(request_id)
                     continue
-                session = Session(service.output_limit, request_id=request_id)
+                session = Session(
+                    service.output_limit,
+                    request_id=request_id,
+                    wakeup=wakeup if wake_write is not None else None,
+                )
                 sessions[request_id] = session
             activity[request_id] = time.monotonic()
             service.submit(session, message)
     finally:
         for session in sessions.values():
             session.cancelled.set()
+        if wake_read is not None:
+            wake_read.close()
+            wake_write.close()
