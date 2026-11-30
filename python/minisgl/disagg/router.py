@@ -311,7 +311,11 @@ class WorkerPool:
             and health.get("decode_prefix_reuse") is True
             and type(health.get("layered_transfer")) is bool
             and worker_transfer_mode(health)
-            in (LAYERED_TRANSFER_MODES if health.get("layered_transfer") else ("tcp",))
+            in (
+                LAYERED_TRANSFER_MODES
+                if health.get("layered_transfer")
+                else ("tcp", "shared_pool_handoff")
+            )
             and isinstance(health.get("layout"), dict)
             and transfer.get("status", "ready") in ("ready", "degraded")
             and native.get("state", "ready") in ("ready", "degraded")

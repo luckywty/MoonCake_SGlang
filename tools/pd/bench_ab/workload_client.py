@@ -30,6 +30,7 @@ class LoadConfig:
     background_streams: int = 12
     background_input: int = 512
     background_output: int = 512
+    background_ready_tokens: int = 2
     burst_min: int = 4096
     burst_max: int = 8192
     burst_output: int = 64
@@ -64,6 +65,9 @@ class LoadConfig:
         for name in ("e1_requests", "e2_seconds"):
             if getattr(args, name) is not None:
                 values[name] = getattr(args, name)
+        for name in ("prefix_count", "background_streams", "background_ready_tokens"):
+            if getattr(args, name, None) is not None:
+                values[name] = getattr(args, name)
         for name in ("e1_concurrency", "burst_qps"):
             if getattr(args, name) is not None:
                 values[name] = tuple(
@@ -72,6 +76,10 @@ class LoadConfig:
         result = cls(**values)
         if (
             result.e1_requests < 1
+            or result.prefix_count < 1
+            or result.background_streams < 1
+            or result.background_ready_tokens not in (1, 2)
+            or result.background_output < result.background_ready_tokens
             or not math.isfinite(result.e2_seconds)
             or result.e2_seconds <= 0
             or not result.e1_concurrency
@@ -81,7 +89,7 @@ class LoadConfig:
         if (
             min(result.e1_concurrency) < 1
             or max(result.e1_concurrency) > result.e1_requests
-            or min(result.burst_qps) <= 0
+            or min(result.burst_qps) < 0
             or any(not math.isfinite(q) for q in result.burst_qps)
             or len(set(result.e1_concurrency)) != len(result.e1_concurrency)
             or len(set(result.burst_qps)) != len(result.burst_qps)
@@ -91,6 +99,16 @@ class LoadConfig:
 
 
 def add_load_arguments(parser):
+    parser.add_argument("--prefix-count", type=int, help="Independent E1 prefixes; default=24")
+    parser.add_argument(
+        "--background-streams", type=int, help="E2 closed-loop lanes; full=12, smoke=2"
+    )
+    parser.add_argument(
+        "--background-ready-tokens",
+        type=int,
+        choices=(1, 2),
+        help="Token count required before burst injection; 2 proves D is decoding",
+    )
     parser.add_argument(
         "--e1-requests", type=int, help="Measured requests per concurrency; full=96, smoke=24"
     )
@@ -98,7 +116,9 @@ def add_load_arguments(parser):
     parser.add_argument(
         "--e2-seconds", type=float, help="Poisson injection window per rate; full=60, smoke=4"
     )
-    parser.add_argument("--burst-qps", help="CSV; full=0.5,1,2; smoke=1")
+    parser.add_argument(
+        "--burst-qps", help="CSV; 0 enables the no-burst baseline; full=0.5,1,2; smoke=1"
+    )
 
 
 @dataclass
@@ -167,6 +187,10 @@ class TokenFactory:
         return jobs
 
     def e2_bursts(self, config, qps):
+        if not math.isfinite(qps) or qps < 0:
+            raise ValueError("Poisson rate must be finite and nonnegative")
+        if qps == 0:
+            return []
         rng = self.rng(f"e2/poisson/{qps:g}")
         offset, result = rng.expovariate(qps), []
         while offset < config.e2_seconds:
@@ -222,6 +246,7 @@ async def measure(
     timeout=300,
     planned=None,
     on_first=None,
+    on_token=None,
     transport=http_request,
 ):
     request_id = str(uuid4())
@@ -280,6 +305,26 @@ async def measure(
                 item = json.loads(data)
                 if "error" in item:
                     raise RuntimeError(str(item["error"]))
+                if "pd_timings" in item:
+                    timing = item["pd_timings"]
+                    allowed = {
+                        "t_p_prefill",
+                        "t_p_d2h_commit",
+                        "t_proxy_d_queue",
+                        "t_d_h2d_install",
+                        "t_d_step2",
+                    }
+                    if (
+                        not isinstance(timing, dict)
+                        or set(timing) - allowed
+                        or any(
+                            type(v) not in (int, float) or not math.isfinite(v) or v < 0
+                            for v in timing.values()
+                        )
+                    ):
+                        raise ValueError("Invalid handoff timing SSE event")
+                    record.update(timing)
+                    continue
                 index = len(record["token_ids"])
                 token = item.get("token_id")
                 if (
@@ -297,6 +342,8 @@ async def measure(
                 record["token_times_s"].append(time.perf_counter() - origin)
                 if index == 0 and on_first:
                     on_first()
+                if on_token:
+                    on_token(index)
             if not done or len(record["token_ids"]) != job.count:
                 raise ValueError(
                     f"Incomplete stream: DONE={done}, tokens={len(record['token_ids'])}/{job.count}"
@@ -490,14 +537,18 @@ async def run_e2(url, factory, load, *, group, output, timeout=300):
                 )
                 for i in range(load.background_streams)
             ]
-            warm += [
-                Job(
-                    f"warm-burst-{qps}",
-                    factory.exact("e2/warm-burst", load.burst_max),
-                    load.burst_output,
-                    "burst",
-                )
-            ]
+            warm += (
+                [
+                    Job(
+                        f"warm-burst-{qps}",
+                        factory.exact("e2/warm-burst", load.burst_max),
+                        load.burst_output,
+                        "burst",
+                    )
+                ]
+                if qps > 0
+                else []
+            )
             warm_results = await closed_loop(
                 url,
                 warm,
@@ -525,8 +576,14 @@ async def run_e2(url, factory, load, *, group, output, timeout=300):
                 while time.perf_counter() < bounds["end"]:
 
                     def first():
-                        first_seen[lane] = True
-                        ready[lane].set()
+                        if load.background_ready_tokens == 1:
+                            first_seen[lane] = True
+                            ready[lane].set()
+
+                    def progress(index):
+                        if index + 1 >= load.background_ready_tokens:
+                            first_seen[lane] = True
+                            ready[lane].set()
 
                     job = Job(
                         f"bg-{lane}-{i}",
@@ -545,6 +602,7 @@ async def run_e2(url, factory, load, *, group, output, timeout=300):
                         origin=origin,
                         timeout=timeout,
                         on_first=first,
+                        on_token=progress,
                     )
                     records.append(record)
                     sink.add(record)
@@ -595,6 +653,7 @@ async def run_e2(url, factory, load, *, group, output, timeout=300):
                         "scheduled_bursts": len(bursts),
                         "arrival_offsets_s": [t for t, _ in bursts],
                         "background_streams": load.background_streams,
+                        "background_ready_tokens": load.background_ready_tokens,
                         "before": before,
                         "after": after,
                         "background_broken": sum(

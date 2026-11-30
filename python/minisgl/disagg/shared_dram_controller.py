@@ -98,7 +98,7 @@ class SharedPoolAdapter:
             "mode": "shared_shm",
             "capacity_bytes": self.manifest.registered_bytes,
             "capacity_pages": self.manifest.capacity,
-            **self.client.last_health,
+            **self.client.call("health"),
         }
 
     def begin(self, transaction):
@@ -136,7 +136,9 @@ class SharedDramController(DramController):
     def begin(self, request, *, decode=False, cancelled=None):
         # P may already publish prompt pages; D's complete imported pages are
         # harmless duplicates. Include them, as well as new Decode/seam pages.
-        return super().begin(request, decode=False, cancelled=cancelled)
+        return super().begin(
+            request, decode=decode and getattr(self, "handoff_mode", False), cancelled=cancelled
+        )
 
     def offload(self, ctx):
         state, req = ctx.dram, ctx.req

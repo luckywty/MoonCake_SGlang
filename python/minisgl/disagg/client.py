@@ -8,7 +8,7 @@ import math
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from threading import BoundedSemaphore, Event
+from threading import BoundedSemaphore, Event, Lock
 from uuid import uuid4
 
 from .admission import AdmissionBudget, AdmissionError
@@ -40,8 +40,8 @@ class RemoteUnavailableError(RemoteWorkerError):
     pass
 
 
-def response(channel: Channel, status: str) -> dict:
-    message = channel.receive()
+def response(channel: Channel, status: str, *, timeout=None) -> dict:
+    message = channel.receive() if timeout is None else channel.receive(timeout=timeout)
     if message.get("status") == "error":
         if message.get("code") == "busy":
             raise RemoteCapacityError(str(message.get("error", "worker capacity is busy")))
@@ -206,6 +206,9 @@ class PDClient:
         timeout: float = 120.0,
         max_inflight_requests: int = 128,
         max_inflight_tokens: int = 1048576,
+        handoff_queue_timeout: float = 120.0,
+        handoff_backoff_ms: float = 10.0,
+        handoff_queue_size: int | None = None,
     ):
         endpoint_address(prefill)  # 主要用于验证传入的端点格式能否被解析。
         endpoint_address(decode)
@@ -215,6 +218,22 @@ class PDClient:
         self.decode = decode
         self.timeout = timeout
         self.admission = AdmissionBudget(max_inflight_requests, max_inflight_tokens)
+        if (
+            not math.isfinite(handoff_queue_timeout)
+            or handoff_queue_timeout <= 0
+            or not math.isfinite(handoff_backoff_ms)
+            or handoff_backoff_ms <= 0
+            or (
+                handoff_queue_size is not None
+                and (type(handoff_queue_size) is not int or handoff_queue_size < 1)
+            )
+        ):
+            raise ValueError("handoff queue timeout, backoff and size must be positive")
+        self.handoff_queue_timeout = handoff_queue_timeout
+        self.handoff_backoff = handoff_backoff_ms / 1000
+        self.handoff_queue_slots = BoundedSemaphore(handoff_queue_size or max_inflight_requests)
+        self.handoff_directories = {}
+        self.handoff_directory_lock = Lock()
         self.cache_finalizers = ThreadPoolExecutor(
             max_workers=2, thread_name_prefix="pd-cache-finalize"
         )
@@ -222,6 +241,29 @@ class PDClient:
 
     def close(self):
         self.cache_finalizers.shutdown(wait=True, cancel_futures=False)
+        for directory in self.handoff_directories.values():
+            directory.close(drained=True)
+        self.handoff_directories.clear()
+
+    def _handoff_directory(self, identity):
+        from pathlib import Path
+
+        from .prefix_hash import PrefixHashSpec
+        from .shared_dram_directory import SharedDramClient
+        from .shared_dram_pool import SharedDramManifest
+
+        key = identity["host_id"], identity["pool"]
+        with self.handoff_directory_lock:
+            if key not in self.handoff_directories:
+                manifest = SharedDramManifest.from_json(Path(identity["manifest"]).read_text())
+                if (manifest.host_id, manifest.name) != key:
+                    raise ValueError("shared-pool routing identity changed")
+                self.handoff_directories[key] = SharedDramClient(
+                    manifest,
+                    domain_id=PrefixHashSpec(identity["spec"]).domain_id,
+                    timeout=min(5.0, self.timeout),
+                )
+            return self.handoff_directories[key]
 
     def _cache_rpc(self, endpoint, message):
         with socket.create_connection(endpoint_address(endpoint), timeout=0.2) as sock:
@@ -263,6 +305,7 @@ class PDClient:
         cancel=None,
         request_id=None,
         prepared_prefix=None,
+        timings=None,
     ):
         # Validate before acquiring a shared budget. Each admitted stream owns
         # its own sockets; only accounting updates hold the condition lock.
@@ -270,6 +313,8 @@ class PDClient:
         StartRequest(request_id, 0, tuple(prompt_ids), max_tokens, ignore_eos)
         with self.admission.reserve(len(prompt_ids) + max_tokens, self.timeout, cancel):
             metadata = {} if prepared_prefix is None else {"prepared_prefix": prepared_prefix}
+            if timings is not None:
+                metadata["timings"] = timings
             yield from self._stream(
                 prompt_ids,
                 max_tokens,
@@ -288,6 +333,7 @@ class PDClient:
         cancel: Event | None = None,
         request_id=None,
         prepared_prefix=None,
+        timings=None,
     ):
         # 构造一个请求
         request = StartRequest(
@@ -325,7 +371,8 @@ class PDClient:
                     type(layered) is not bool
                     or capabilities.get("handoff_version") != HANDOFF_VERSION
                     or capabilities.get("decode_prefix_reuse") is not True
-                    or mode not in (LAYERED_TRANSFER_MODES if layered else ("tcp",))
+                    or mode
+                    not in (LAYERED_TRANSFER_MODES if layered else ("tcp", "shared_pool_handoff"))
                 ):
                     raise ValueError(
                         "incompatible Prefill protocol; upgrade Workers and clients together"
@@ -347,6 +394,47 @@ class PDClient:
 
                 if not compatible_history(capabilities, decode_caps):
                     raise ValueError("P/D shared history host/pool differs")
+                if mode == "shared_pool_handoff":
+                    from .pool_handoff_client import stream_shared_pool
+
+                    cache_endpoints.clear()  # This mode has explicit handoff ownership, no cache transaction.
+                    d.socket.close()  # Capability discovery allocated no GPU resources.
+
+                    def admit(descriptor, remaining):
+                        target = connect(self.decode)
+                        try:
+                            target.send(
+                                {
+                                    "op": "admit_from_shared_pool",
+                                    "descriptor": descriptor.to_object(),
+                                    "attempt_id": str(uuid4()),
+                                }
+                            )
+                            item = response(
+                                target, "admitted", timeout=min(remaining, self.timeout)
+                            )
+                            if item.get("transfer_id") != request.transfer_id:
+                                raise ValueError("incorrect shared-pool admission acknowledgment")
+                            return target
+                        except BaseException:
+                            target.socket.close()
+                            raise
+
+                    yield from stream_shared_pool(
+                        request,
+                        p,
+                        capabilities["shared_dram"],
+                        admit,
+                        timeout=self.timeout,
+                        queue_timeout=self.handoff_queue_timeout,
+                        backoff=self.handoff_backoff,
+                        queue_slots=self.handoff_queue_slots,
+                        cancel=cancel,
+                        timings=timings,
+                        directory=self._handoff_directory(capabilities["shared_dram"]),
+                    )
+                    completed = True
+                    return
                 if mode == "shm_dram" and (
                     not capabilities.get("host_id")
                     or capabilities.get("host_id") != decode_caps.get("host_id")
@@ -395,8 +483,11 @@ class PDClient:
         cancel=None,
         request_id=None,
         prepared_prefix=None,
+        timings=None,
     ) -> list[int]:
         metadata = {} if prepared_prefix is None else {"prepared_prefix": prepared_prefix}
+        if timings is not None:
+            metadata["timings"] = timings
         return list(
             self.stream(
                 prompt_ids,
@@ -416,6 +507,9 @@ def main() -> None:
     parser.add_argument("--prefill")
     parser.add_argument("--decode")
     add_routing_args(parser)
+    from .pool_handoff_client import add_handoff_client_args
+
+    add_handoff_client_args(parser)
     parser.add_argument("--input-ids", required=True, help="JSON array of input token IDs")
     parser.add_argument("--max-tokens", type=int, default=16)
     parser.add_argument("--ignore-eos", action="store_true")
@@ -439,9 +533,19 @@ def main() -> None:
                 ready_timeout=args.worker_ready_timeout,
                 max_quarantined_bytes=args.max_quarantined_bytes,
                 routing_config=policy_config(args),
+                handoff_queue_timeout=args.pd_handoff_queue_timeout,
+                handoff_backoff_ms=args.pd_handoff_backoff_ms,
+                handoff_queue_size=args.pd_handoff_queue_size,
             )
         elif args.prefill and args.decode:
-            client = PDClient(args.prefill, args.decode, timeout=args.timeout)
+            client = PDClient(
+                args.prefill,
+                args.decode,
+                timeout=args.timeout,
+                handoff_queue_timeout=args.pd_handoff_queue_timeout,
+                handoff_backoff_ms=args.pd_handoff_backoff_ms,
+                handoff_queue_size=args.pd_handoff_queue_size,
+            )
         else:
             raise ValueError("both P and D endpoints or address lists are required")
     except (ValueError, OSError) as exc:

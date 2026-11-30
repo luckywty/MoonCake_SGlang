@@ -134,7 +134,9 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     parser.add_argument("--pd-data-port", type=int, default=None)
     parser.add_argument("--pd-advertise-host", default=None)
     parser.add_argument(
-        "--pd-transfer-backend", choices=("tcp", "mooncake", "shm_dram"), default="tcp"
+        "--pd-transfer-backend",
+        choices=("tcp", "mooncake", "shm_dram", "shared_pool_handoff"),
+        default="tcp",
     )
     parser.add_argument("--pd-shm-manifest", default=os.environ.get("MINISGL_SHM_MANIFEST"))
     parser.add_argument("--pd-numa-id", type=int, default=0)
@@ -349,6 +351,11 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
         )
     try:
         kwargs["pd_dram"] = pop_dram_config(kwargs)
+        if (
+            kwargs["pd_transfer_backend"] == "shared_pool_handoff"
+            and kwargs["pd_dram_cache_mode"] != "shared_shm"
+        ):
+            raise ValueError("shared_pool_handoff requires --pd-dram-cache-mode shared_shm")
         if kwargs["pd_dram_cache_mode"] == "shared_shm" and (
             not kwargs["pd_dram"].enabled or kwargs["pd_dram"].remote_enabled
         ):

@@ -193,6 +193,11 @@ class SharedDramServiceMixin:
                         self._shared_finish_restore(ctx)
 
     def _shared_can_free(self, ctx):
+        if getattr(self, "pool_handoff", False):
+            if not self._pool_can_free(ctx):
+                return False
+            if self.is_prefill:
+                return True
         future = ctx.shared_pin_future
         if future is not None:
             if not future.done():

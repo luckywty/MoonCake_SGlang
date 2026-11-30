@@ -201,6 +201,27 @@ class MHAKVCache(BaseKVCachePool):
         return slots.to(device=self.device, dtype=torch.int64)
 
     @torch.inference_mode()
+    def export_pages_into(self, destination: torch.Tensor, indices: torch.Tensor) -> None:
+        """Gather a bounded page batch across all layers with one index_select."""
+        batch, page = indices.shape
+        heads, dim = self._storage_shape[1:]
+        packed = self._kv_buffer.flatten(2, 3).index_select(2, indices.flatten())
+        destination.view(self.dtype).view(batch, self.num_layers, 2, page, heads, dim).copy_(
+            packed.view(2, self.num_layers, batch, page, heads, dim).permute(2, 1, 0, 3, 4, 5)
+        )
+
+    @torch.inference_mode()
+    def import_pages_from(self, source: torch.Tensor, indices: torch.Tensor) -> None:
+        """Scatter the same packed page layout, batching layer and page work."""
+        batch, page = indices.shape
+        heads, dim = self._storage_shape[1:]
+        packed = source.view(self.dtype).view(batch, self.num_layers, 2, page, heads, dim)
+        packed = packed.permute(2, 1, 0, 3, 4, 5).reshape(
+            2, self.num_layers, batch * page, heads, dim
+        )
+        self._kv_buffer.flatten(2, 3).index_copy_(2, indices.flatten(), packed)
+
+    @torch.inference_mode()
     def export_page_into(self, destination: torch.Tensor, indices: torch.Tensor) -> None:
         """Trusted scheduler-owned slots -> preallocated [layer,K/V,token,head,dim]."""
         heads, dim = self._storage_shape[1:]

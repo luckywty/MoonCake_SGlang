@@ -127,7 +127,7 @@ def cpu_pinned_allocations():
 
 def reference_tokens(prompt, max_tokens, ignore_eos=True):
     tp_info._TP_INFO = tp_info.DistributedInfo(0, 1)
-    engine = TinyEngine(1)
+    engine = TinyEngine(max(1, (len(prompt) + max_tokens + 31) // 32))
     sequence = list(prompt)
     outputs = []
     for _ in range(max_tokens):

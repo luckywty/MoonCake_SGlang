@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import importlib
 import json
+import logging
 import multiprocessing as mp
 import os
 import queue
@@ -249,10 +250,16 @@ class RoutedPD:
     def __init__(self, args):
         self.args, self.client, self.pool, self.observer = args, None, None, None
         self.slots = asyncio.BoundedSemaphore(args.max_running_requests * 2)
+        self.request_timings = {}
 
     async def start(self):
+        from minisgl.disagg.async_bridge import StreamExecutor
         from minisgl.disagg.routed_client import RoutedPDClient
         from minisgl.disagg.routing_policy import RoutingConfig
+
+        self.streams = StreamExecutor(
+            self.args.max_running_requests * 2, getattr(self.args, "pd_stream_workers", None)
+        )
 
         self.pool = ProcessPoolExecutor(
             max_workers=self.args.hash_workers, mp_context=mp.get_context("spawn")
@@ -266,6 +273,9 @@ class RoutedPD:
             max_inflight_requests=self.args.max_running_requests * 2,
             max_inflight_tokens=self.args.max_running_requests * 2 * self.args.max_seq_len,
             routing_config=RoutingConfig(policy="cache_aware", affinity_mode="balanced"),
+            handoff_queue_timeout=getattr(self.args, "pd_handoff_queue_timeout", 120.0),
+            handoff_backoff_ms=getattr(self.args, "pd_handoff_backoff_ms", 10.0),
+            handoff_queue_size=getattr(self.args, "pd_handoff_queue_size", None),
         )
         await asyncio.to_thread(self.client.start)
         self.spec = self.client.prefix_spec()
@@ -303,8 +313,15 @@ class RoutedPD:
             future.cancel()  # Running jobs retain their admission slot until completion.
             raise
         cancelled, lock = threading.Event(), threading.Lock()
+        timings = self.request_timings[rid] = {}
         iterator = self.client.stream(
-            ids, count, ignore_eos=True, cancel=cancelled, request_id=rid, prepared_prefix=prepared
+            ids,
+            count,
+            ignore_eos=True,
+            cancel=cancelled,
+            request_id=rid,
+            prepared_prefix=prepared,
+            timings=timings,
         )
 
         def pull():
@@ -316,16 +333,21 @@ class RoutedPD:
                 iterator.close()
 
         try:
-            while (token := await asyncio.to_thread(pull)) is not None:
+            while (token := await self.streams.run(pull)) is not None:
                 yield token
         finally:
             cancelled.set()
-            cleanup = asyncio.create_task(asyncio.to_thread(close))
+            cleanup = asyncio.create_task(self.streams.run(close))
             try:
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError:
                 await cleanup
                 raise
+            finally:
+                if timings:
+                    logging.getLogger(__name__).info(
+                        "pd_request %s", json.dumps({"request_id": rid, **timings})
+                    )
 
     async def health(self):
         workers = await asyncio.gather(
@@ -352,6 +374,8 @@ class RoutedPD:
             finally:
                 if self.observer:
                     await asyncio.to_thread(self.observer.close, drained=True)
+                if hasattr(self, "streams"):
+                    await self.streams.close()
 
 
 def create_app(backend, args):
@@ -437,14 +461,21 @@ def create_app(backend, args):
                     index += 1
                 if index != count:
                     raise ValueError(f"Backend returned {index}/{count} tokens")
+                timings = getattr(backend, "request_timings", {}).get(rid)
+                if timings:
+                    yield ("data: " + json.dumps({"pd_timings": timings}) + "\n\n").encode()
                 yield b"data: [DONE]\n\n"
             except Exception as exc:
+                timings = getattr(backend, "request_timings", {}).get(rid)
+                if timings:
+                    yield ("data: " + json.dumps({"pd_timings": timings}) + "\n\n").encode()
                 yield (
                     "data: " + json.dumps({"error": f"{type(exc).__name__}: {exc}"}) + "\n\n"
                 ).encode()
                 yield b"data: [DONE]\n\n"
             finally:
                 await finish()
+                getattr(backend, "request_timings", {}).pop(rid, None)
 
         return StreamingResponse(
             stream(),
@@ -470,6 +501,10 @@ def main():
     parser.add_argument("--page-size", type=int, default=16)
     parser.add_argument("--num-pages", type=int)
     parser.add_argument("--hash-workers", type=int, choices=(2, 3, 4), default=2)
+    parser.add_argument("--pd-stream-workers", type=int)
+    parser.add_argument("--pd-handoff-queue-timeout", type=float, default=120.0)
+    parser.add_argument("--pd-handoff-backoff-ms", type=float, default=10.0)
+    parser.add_argument("--pd-handoff-queue-size", type=int)
     parser.add_argument("--prefill", default="127.0.0.1:1919")
     parser.add_argument("--decode", default="127.0.0.1:1921")
     parser.add_argument("--cpus")
@@ -484,6 +519,7 @@ def main():
         raise ValueError("Group A must use the exact pinned official source")
     import uvicorn
 
+    logging.basicConfig(level=logging.INFO)
     backend = NativeUnified(args) if args.kind == "unified" else RoutedPD(args)
     uvicorn.run(
         create_app(backend, args),

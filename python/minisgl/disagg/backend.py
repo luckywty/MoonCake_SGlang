@@ -19,6 +19,12 @@ def create_transfer_backend(args):
     from .cluster_config import main_registered_budget
 
     registered_budget = main_registered_budget(args)
+    if name == "shared_pool_handoff":
+        from .pool_handoff_protocol import SharedPoolHandoffBackend
+
+        if args.pd_dram_cache_mode != "shared_shm":
+            raise ValueError("shared_pool_handoff requires --pd-dram-cache-mode shared_shm")
+        return SharedPoolHandoffBackend(args.pd_max_transfer_bytes)
     if name == "tcp":
         return TcpTransferBackend(bind, max_transfer_bytes=args.pd_max_transfer_bytes, **kwargs)
     if name == "mooncake":

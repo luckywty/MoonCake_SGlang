@@ -71,7 +71,15 @@ def parser():
     p.add_argument("--worker-host", default="127.0.0.1")
     p.add_argument("--worker-advertise-host", default=None)
     p.add_argument("--pd-mooncake-host", default=None)
-    p.add_argument("--pd-transfer-backend", choices=("tcp", "mooncake", "shm_dram"), default="tcp")
+    p.add_argument(
+        "--pd-transfer-backend",
+        choices=("tcp", "mooncake", "shm_dram", "shared_pool_handoff"),
+        default="tcp",
+    )
+    from .pool_handoff_client import add_handoff_client_args
+
+    add_handoff_client_args(p)
+    p.add_argument("--pd-handoff-pin-fraction", type=float, default=0.5)
     p.add_argument("--pd-dram-cache-mode", choices=("private", "shared_shm"), default="private")
     p.add_argument(
         "--pd-shared-dram-numa-bytes", help="JSON per-node budgets within host-wide cache bytes"
@@ -291,7 +299,11 @@ class ClusterSupervisor:
 
             self.history_pool = SharedDramPool(self.args.shared_history_manifest, create=True)
             self.history_server = SharedDramServer(
-                SharedDramDirectory(self.history_pool, policy=self.args.shared_history_policy)
+                SharedDramDirectory(
+                    self.history_pool,
+                    policy=self.args.shared_history_policy,
+                    handoff_pin_fraction=self.args.pd_handoff_pin_fraction,
+                )
             )
         if self.args.pd_transfer_backend == "shm_dram" and self.specs:
             from .shm_relay_pool import SharedRelayPool
@@ -363,6 +375,15 @@ class ClusterSupervisor:
         if self.args.routing_seed is not None:
             command += ["--routing-seed", str(self.args.routing_seed)]
         command += policy_cli_args(self.args)
+        for name in (
+            "pd_handoff_queue_timeout",
+            "pd_handoff_backoff_ms",
+            "pd_handoff_queue_size",
+            "pd_stream_workers",
+        ):
+            value = getattr(self.args, name)
+            if value is not None:
+                command += ["--" + name.replace("_", "-"), str(value)]
         self.children.append(
             (
                 "gateway",
@@ -453,6 +474,16 @@ def main(argv=None):
     args.dram_remote_enabled = "--pd-dram-remote-pull" in worker_args
     try:
         routing = policy_config(args)
+        if (
+            not math.isfinite(args.pd_handoff_pin_fraction)
+            or not 0 < args.pd_handoff_pin_fraction <= 1
+        ):
+            raise ValueError("handoff pin fraction must be in (0, 1]")
+        if (
+            args.pd_transfer_backend == "shared_pool_handoff"
+            and args.pd_dram_cache_mode != "shared_shm"
+        ):
+            raise ValueError("shared_pool_handoff requires --pd-dram-cache-mode shared_shm")
         if args.pd_shared_dram_numa_nodes is not None and args.pd_dram_cache_mode != "shared_shm":
             raise ValueError("--pd-shared-dram-numa-nodes requires --pd-dram-cache-mode shared_shm")
         for value in (

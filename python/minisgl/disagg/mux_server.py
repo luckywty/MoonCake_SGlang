@@ -77,6 +77,13 @@ def serve_multiplex(service, sock, channel, handshake, stopping):
                     )
                 continue
             session = sessions.get(request_id)
+            if session is not None and message == {"op": "cancel", "transfer_id": request_id}:
+                # The envelope identifies an admission attempt. Its handoff's
+                # transfer_id may differ after a busy retry; cancellation still
+                # belongs to this session, never a different request.
+                if not session.done.is_set():
+                    session.cancelled.set()
+                continue
             if session is None:
                 if message == {"op": "health"}:
                     channel.send(envelope(request_id, service.health(), terminal=True))

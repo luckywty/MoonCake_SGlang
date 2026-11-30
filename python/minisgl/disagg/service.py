@@ -28,6 +28,8 @@ from .control import CancelledError, Channel, StartRequest
 from .dram_service import DramServiceMixin
 from .layered_protocol import LayeredReceiveTicket
 from .layered_sender import BatchTransferEntry, BatchTransferPlan
+from .pool_handoff_protocol import MODE
+from .pool_handoff_service import PoolHandoffServiceMixin
 from .prefix_events import PrefixPublisher
 from .prefix_hash import PREFIX_INDEX_VERSION, PrefixHashSpec
 from .protocol import HANDOFF_VERSION, KVTransferMetadata, ReceiveTicket, RequestHandoff
@@ -93,7 +95,9 @@ class RequestContext:
         return len(self.request.prompt_ids) - self.decode_prefix_len
 
 
-class WorkerService(DramServiceMixin):
+class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
+    pool_handoff = False
+
     def __init__(self, scheduler, backend, timeout):
         self.s, self.backend, self.timeout = scheduler, backend, timeout
         config = getattr(scheduler, "pd_service_config", {})
@@ -110,6 +114,7 @@ class WorkerService(DramServiceMixin):
         self.next_uid = 0
         self.layered = bool(getattr(backend, "layered_transfer", False))
         self.transfer_mode = getattr(backend, "transfer_mode", "gpu_direct")
+        self.pool_handoff = self.transfer_mode == MODE
         self.is_prefill = scheduler.role is WorkerRole.PREFILL
         self.instance_id = str(uuid4())
         self.numa_id = getattr(backend, "numa_id", config.get("numa_id", 0))
@@ -157,6 +162,12 @@ class WorkerService(DramServiceMixin):
         self.prefill_ms_per_token = None
         self.snapshot = {}
         self._init_dram(config)
+        if self.pool_handoff and not getattr(self, "shared_history", False):
+            raise ValueError("shared_pool_handoff requires shared_shm history")
+        if self.pool_handoff:
+            self.dram_controller.handoff_mode = True
+            if not self.is_prefill:
+                self.install_stream = self.dram_controller.restore_stream
         self._update_snapshot()
 
     def submit(self, session, message):
@@ -171,8 +182,13 @@ class WorkerService(DramServiceMixin):
     def _update_snapshot(self):
         s = self.s
         capacity = s.engine.num_pages * s.layout.page_size
+        prefill_phases = (
+            ("prefill", "pool_hash", "pool_allocating", "pool_row", "pool_restore")
+            if self.pool_handoff
+            else ("prefill",)
+        )
         waiting = sum(
-            c.phase == "prefill" if self.is_prefill else c.phase != "decode"
+            c.phase in prefill_phases if self.is_prefill else c.phase != "decode"
             for c in self.contexts.values()
         )
         running = (
@@ -183,7 +199,7 @@ class WorkerService(DramServiceMixin):
         pending_tokens = sum(
             max(0, len(c.request.prompt_ids) - max(c.allocated, c.prefix_hit_tokens))
             for c in self.contexts.values()
-            if c.phase == "prefill"
+            if c.phase in prefill_phases
         )
         self.snapshot = {
             "status": "ready",
@@ -197,11 +213,21 @@ class WorkerService(DramServiceMixin):
             "protected_tokens": s.cache_manager.prefix_cache.size_info.protected_size,
             "evictable_tokens": s.cache_manager.prefix_cache.size_info.evictable_size,
             "active_requests": len(self.contexts),
-            "queued_requests": sum(c.phase == "prefill" for c in self.contexts.values()),
-            "installing_requests": sum(c.phase == "installing" for c in self.contexts.values()),
+            "queued_requests": sum(c.phase in prefill_phases for c in self.contexts.values()),
+            "installing_requests": sum(
+                c.phase
+                in (
+                    "installing",
+                    "pool_claim",
+                    "pool_loading",
+                    "pool_input_fence",
+                    "pool_releasing",
+                )
+                for c in self.contexts.values()
+            ),
             "routing_version": 1,
             "handoff_version": HANDOFF_VERSION,
-            "transfer_mode": self.transfer_mode if self.layered else "tcp",
+            "transfer_mode": self.transfer_mode if self.layered or self.pool_handoff else "tcp",
             "numa_id": self.numa_id,
             "host_id": self.host_id,
             "shm_pool": getattr(getattr(self.backend, "manifest", None), "name", None),
@@ -228,7 +254,7 @@ class WorkerService(DramServiceMixin):
     def capabilities(self):
         return {
             "status": "capabilities",
-            "transfer_mode": self.transfer_mode if self.layered else "tcp",
+            "transfer_mode": self.transfer_mode if self.layered or self.pool_handoff else "tcp",
             "layered_transfer": self.layered,
             "concurrent_requests": True,
             "multiplex_version": 1,
@@ -347,6 +373,8 @@ class WorkerService(DramServiceMixin):
         return reply
 
     def _start(self, session, message):
+        if self.pool_handoff:
+            return self._pool_start(session, message)
         op = message.get("op")
         if op == "prefill" and self.is_prefill:
             allowed = {"op", "request", "ticket"} if self.layered else {"op", "request"}
@@ -528,6 +556,15 @@ class WorkerService(DramServiceMixin):
                 return
             return self._start(session, message)
         op = message.get("op")
+        if self.pool_handoff and op == "handoff_adopted" and ctx.phase == "pool_wait_adopt":
+            if message != {"op": op, "transfer_id": ctx.request.transfer_id}:
+                raise ValueError("invalid handoff adoption acknowledgment")
+            ctx.pool_token = None
+            ctx.session.emit(
+                {"status": "retired", "transfer_id": ctx.request.transfer_id}, final=True
+            )
+            self._remove(ctx)
+            return
         if op == "prepare" and not self.layered and ctx.phase == "reserved" and ctx.handoff is None:
             if (
                 set(message) != {"op", "transfer_id", "handoff"}
@@ -601,6 +638,10 @@ class WorkerService(DramServiceMixin):
         return True
 
     def _remove(self, ctx, *, complete=True):
+        if self.pool_handoff and not self._pool_can_free(ctx):
+            ctx.phase = "draining"
+            ctx.drain_complete = complete
+            return False
         if not self._free_pages(ctx):
             ctx.phase = "draining"
             ctx.drain_complete = complete
@@ -769,6 +810,9 @@ class WorkerService(DramServiceMixin):
     def _prefill_result(self, ctx, req, token):
         s, request = self.s, ctx.request
         req.append_host(token)
+        if self.pool_handoff:
+            self._pool_prefill_result(ctx, int(token[0]))
+            return
         slots = s.engine.page_table[req.table_idx, ctx.decode_prefix_len : req.cached_len]
         meta = KVTransferMetadata.from_slots(
             request.transfer_id,
@@ -876,6 +920,8 @@ class WorkerService(DramServiceMixin):
             ) from exc
 
     def _progress(self):
+        if self.pool_handoff:
+            self._pool_progress()
         self._dram_progress()
         for ctx in list(self.contexts.values()):
             try:
@@ -969,6 +1015,9 @@ class WorkerService(DramServiceMixin):
                     "token_id": token,
                     "finished": finished,
                 }
+                if self.pool_handoff and ctx.index == 1:
+                    ctx.pool_metrics["t_d_step2"] = time.monotonic() - ctx.pool_decode_started
+                    message["timings"] = dict(ctx.pool_metrics)
                 ctx.index += 1
                 if finished:
                     ctx.success = True

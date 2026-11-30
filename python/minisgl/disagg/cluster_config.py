@@ -150,6 +150,11 @@ def validate_shared_history(config, *, manifest=None, check_worker=True, check_s
     from .numa import host_id
     from .shared_dram_pool import SharedDramManifest
 
+    if (
+        getattr(config, "pd_transfer_backend", "tcp") == "shared_pool_handoff"
+        and getattr(config, "pd_dram_cache_mode", "private") != "shared_shm"
+    ):
+        raise ValueError("shared_pool_handoff requires shared_shm")
     if getattr(config, "pd_dram_cache_mode", "private") != "shared_shm":
         return None
     if not config.pd_dram.enabled or config.pd_dram.remote_enabled:

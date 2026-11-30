@@ -1,5 +1,9 @@
 # 单机 NUMA 共享历史 KV 缓存
 
+新增显式 `shared_pool_handoff` 模式，可使用同一共享池完成 P→池→D 解耦交接，
+详见 [共享池交接](shared_pool_handoff.md)。下文 reserve-first 和逐页异步 offload
+描述仍适用于已有传输模式。
+
 更新日期：2026-11-28（Asia/Shanghai）。基于 `688378a` 的共享中转后端，新增显式
 `--pd-dram-cache-mode shared_shm`。默认仍为 `private`，现有私有 `dram_pool.py`
 与独立 Mooncake Host TE 跨机拉取路径保持原有行为。

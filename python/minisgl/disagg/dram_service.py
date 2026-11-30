@@ -140,6 +140,8 @@ class DramServiceMixin(SharedDramServiceMixin):
         return {"status": "cache_miss"}
 
     def _stage_dram_live(self, ctx):
+        if getattr(self, "pool_handoff", False) and self.is_prefill:
+            return  # Mandatory handoff writes own P's grants and CUDA fences.
         if (
             self.dram_controller is not None
             and ctx.dram is not None

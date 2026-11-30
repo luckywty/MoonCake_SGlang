@@ -103,6 +103,18 @@ def test_summary_counts_failures_in_denominator_and_success_only_goodput():
     assert summarize([], {"elapsed_s": 1})["ttft_p99_ms"] is None
 
 
+def test_handoff_stage_statistics_keep_completed_phases_from_failed_requests():
+    good, failed = record(), record(False)
+    good.update(t_p_prefill=0.1, t_proxy_d_queue=0.2, t_d_step2=0.01)
+    failed.update(t_p_prefill=0.3, t_proxy_d_queue=1.0)
+    result = summarize([good, failed], {"elapsed_s": 2})
+    assert result["t_p_prefill_p50_ms"] == pytest.approx(200)
+    assert result["t_proxy_d_queue_samples"] == 2
+    assert result["t_d_step2_samples"] == 1
+    assert result["t_d_step2_p95_ms"] == pytest.approx(10)
+    assert result["t_d_h2d_install_p95_ms"] is None
+
+
 def test_window_summary_counts_actual_tokens_and_keeps_request_tpot_separate():
     result = summarize([record()], {"elapsed_s": 2, "window_start_s": 0.15, "window_end_s": 0.45})
     assert result["window_output_tok_per_s"] == pytest.approx(1 / 0.3)
@@ -216,10 +228,13 @@ def test_complete_workload_orchestration_without_gpu_or_sockets(monkeypatch, tmp
         return {"status": "ready", "protocol": PROTOCOL}
 
     async def measured(
-        url, job, *, group, experiment, level, phase, origin, on_first=None, **kwargs
+        url, job, *, group, experiment, level, phase, origin, on_first=None, on_token=None, **kwargs
     ):
         if on_first:
             on_first()
+        if on_token:
+            on_token(0)
+            on_token(1)
         await asyncio.sleep(0.001)
         t = time.perf_counter() - origin
         return {

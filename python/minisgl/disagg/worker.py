@@ -64,6 +64,8 @@ def validate_split_config(config) -> None:
         from .cluster_config import validate_shared_history
 
         validate_shared_history(config)
+    elif getattr(config, "pd_transfer_backend", "tcp") == "shared_pool_handoff":
+        raise ValueError("shared_pool_handoff requires shared_shm")
     mode = getattr(config, "pd_mooncake_transport_mode", "gpu_direct")
     if mode not in MOONCAKE_TRANSPORT_MODES or (
         mode == "host_dram" and getattr(config, "pd_transfer_backend", "tcp") != "mooncake"

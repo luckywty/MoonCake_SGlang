@@ -40,6 +40,18 @@ def summarize(records, phase):
         for label, q in (("p50", 0.50), ("p95", 0.95), ("p99", 0.99)):
             value = percentile([r[name] for r in successful], q)
             result[f"{name}_{label}_ms"] = value * 1000 if value is not None else None
+    for name in (
+        "t_p_prefill",
+        "t_p_d2h_commit",
+        "t_proxy_d_queue",
+        "t_d_h2d_install",
+        "t_d_step2",
+    ):
+        values = [r[name] for r in records if name in r]
+        result[name + "_samples"] = len(values)
+        for label, q in (("p50", 0.5), ("p95", 0.95), ("p99", 0.99)):
+            value = percentile(values, q)
+            result[f"{name}_{label}_ms"] = value * 1000 if value is not None else None
     gaps = [gap for r in successful for gap in r["itl_list"]]
     result["itl_max_ms"] = 1000 * max(gaps) if gaps else None
     result["client_lag_p95_ms"] = 1000 * (
@@ -144,6 +156,19 @@ def collect(root):
                             **summarize(subset, phase),
                         }
                     )
+    baselines = {
+        r["group"]: r
+        for r in rows
+        if r["experiment"] == "e2" and r["cohort"] == "background" and float(r["level"]) == 0
+    }
+    for row in rows:
+        if row["experiment"] == "e2" and row["cohort"] == "background":
+            base = baselines.get(row["group"], {}).get("window_tpot_p95_ms")
+            value = row.get("window_tpot_p95_ms")
+            row["no_burst_window_tpot_p95_ms"] = base
+            row["window_tpot_p95_vs_no_burst"] = (
+                value / base if value is not None and base else None
+            )
     return rows, cache
 
 
@@ -172,7 +197,7 @@ def write_report(root):
         f"运行状态：{manifest.get('status', 'UNKNOWN')}；E0 token 门禁：{gate['status']}。",
         f"Smoke：{manifest.get('config', {}).get('smoke', 'unknown')}。仅有 A/B 两组；原始指标见 metrics.csv。",
         "",
-        "A：官方 9a91cfaf，2×TP=1 Unified，eager；B：1P1D，shm_dram + shared_shm，D Radix 开启，cache_aware/balanced。",
+        f"A：官方 9a91cfaf，2×TP=1 Unified，eager；B：1P1D，{manifest.get('config', {}).get('b_transfer_mode', 'shm_dram')} + shared_shm，D Radix 开启，cache_aware/balanced。",
         "",
         "延迟分位数只用成功请求，失败始终留在分母且不重试。小样本 P95/P99 仅供观察；后台流和突发流分别统计。",
         "",
@@ -223,10 +248,41 @@ def write_report(root):
             )
     lines += [
         "",
+        "| 交接阶段（P50/P95 ms；仅已完成阶段） | 实验/档位/流 | P Prefill | P D2H+commit | 代理 D 排队 | D H2D 安装 | D 第 2 token |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for row in rows:
+        if row.get("t_p_prefill_samples", 0):
+            timing_names = (
+                "t_p_prefill",
+                "t_p_d2h_commit",
+                "t_proxy_d_queue",
+                "t_d_h2d_install",
+                "t_d_step2",
+            )
+            lines.append(
+                f"| {row['group'].upper()} | {row['experiment']}/{row['level']}/{row['cohort']} | "
+                + " | ".join(quantiles(row, n, ("p50", "p95")) for n in timing_names)
+                + " |"
+            )
+    lines += [
+        "",
         "恢复/input 比例不是目录查询命中率：服务未暴露合适的查询分母，dram_lookup_hit_rate 保留为 null。完整前后 health、淘汰和失败证据保存在 phases.json。",
         "本实验评估整套 A/B 系统；B 同时启用 D HBM Radix 与共享历史缓存，不能把全部差异归因于 DRAM。",
-        "E1 16 路不同上下文可能超过单 D 的 5 GiB 预算；容量拒绝必须结合失败率解读。",
+        f"E1 高并发可能超过单 D 的 {manifest.get('config', {}).get('e1_hbm_gib', 5)} GiB KV 预算；结合失败率、代理排队时间解释容量压力。",
     ]
+    controlled = [r for r in rows if r.get("window_tpot_p95_vs_no_burst") is not None]
+    if controlled:
+        lines += [
+            "",
+            "| E2 背景流 | 组 | 窗口 TPOT P95 ms | 本组 0 QPS 基线 ms | 相对基线倍率 |",
+            "|---|---|---|---|---|",
+        ]
+        for row in controlled:
+            lines.append(
+                f"| {row['level']} QPS | {row['group'].upper()} | {number(row['window_tpot_p95_ms'])} | "
+                f"{number(row['no_burst_window_tpot_p95_ms'])} | {number(row['window_tpot_p95_vs_no_burst'])} |"
+            )
     for row in rows:
         if row["errors"]:
             lines += [

@@ -61,6 +61,20 @@ def test_actual_production_planner_enforces_five_gib_and_two_distinct_pool_budge
     assert e2["num_pages"] is None and e2["max_transfer_bytes"] >= 8192 * 144 * 1024
 
 
+def test_shared_handoff_planner_uses_no_relay_and_passes_real_mode_flags(planned, tmp_path):
+    from dataclasses import replace
+
+    config, geometry, topology = planned
+    config = replace(config, b_transfer_mode="shared_pool_handoff", pd_handoff_queue_timeout=17)
+    runner = ServerRunner(config, tmp_path, geometry=geometry, topology=topology)
+    plan, commands = runner.commands("b", "e1")
+    assert plan["relay_registered_bytes"] == 0
+    assert plan["required_shm_bytes"] == plan["history_registered_bytes"]
+    launcher, gateway = [c[1] for c in commands]
+    assert launcher[launcher.index("--pd-transfer-backend") + 1] == "shared_pool_handoff"
+    assert gateway[gateway.index("--pd-handoff-queue-timeout") + 1] == "17"
+
+
 def flags_in_source(text):
     return {
         n.value

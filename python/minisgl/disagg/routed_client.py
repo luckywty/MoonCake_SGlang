@@ -35,6 +35,9 @@ class RoutedPDClient(PDClient):
         max_quarantined_bytes=0,
         pool=None,
         routing_config=None,
+        handoff_queue_timeout=120.0,
+        handoff_backoff_ms=10.0,
+        handoff_queue_size=None,
     ):
         if not prefill_addrs or not decode_addrs:
             raise ValueError("nonempty P and D address lists are required")
@@ -46,6 +49,9 @@ class RoutedPDClient(PDClient):
             timeout=timeout,
             max_inflight_requests=max_inflight_requests,
             max_inflight_tokens=max_inflight_tokens,
+            handoff_queue_timeout=handoff_queue_timeout,
+            handoff_backoff_ms=handoff_backoff_ms,
+            handoff_queue_size=handoff_queue_size,
         )
         self.pool = pool or WorkerPool(
             prefill_addrs,
@@ -232,6 +238,7 @@ class RoutedPDClient(PDClient):
         cancel=None,
         request_id=None,
         prepared_prefix=None,
+        timings=None,
     ):
         request_id = request_id or str(uuid4())
         with self.active_lock:
@@ -246,6 +253,7 @@ class RoutedPDClient(PDClient):
                 cancel=cancel,
                 request_id=request_id,
                 prepared_prefix=prepared_prefix,
+                timings=timings,
             )
         finally:
             with self.active_lock:
@@ -261,6 +269,7 @@ class RoutedPDClient(PDClient):
         cancel=None,
         request_id=None,
         prepared_prefix=None,
+        timings=None,
     ):
         self.start()
         request = StartRequest(
@@ -279,6 +288,12 @@ class RoutedPDClient(PDClient):
             prepared_prefix = prepare_prefix(request.prompt_ids, spec)
         if cancel is not None and cancel.is_set():
             raise InterruptedError("request cancelled")
+        modes = {worker_transfer_mode(n.health) for n in self.pool.healthy("prefill")}
+        if "shared_pool_handoff" in modes:
+            if len(modes) != 1:
+                raise ValueError("shared_pool_handoff cannot mix with reserve-first P Workers")
+            yield from self._stream_pool_bound(request, cancel, prepared_prefix, timings)
+            return
         p = d = None
         held_prefill = held_decode = None
         cache_endpoints = []
@@ -331,3 +346,94 @@ class RoutedPDClient(PDClient):
                 finally:
                     self.router.release(held_prefill)
                     self.router.release(held_decode)
+
+    def _stream_pool_bound(self, request, cancel, prepared_prefix, timings):
+        from .pool_handoff_client import stream_shared_pool
+        from .shared_dram_routing import compatible_history
+
+        prefill = decode = p = None
+        try:
+            for bucket in self.router.buckets_for(request):
+                try:
+                    hits = self._prefix_matches(request, bucket, cancel, prepared_prefix)
+                    prefill = self.router.acquire_prefill(
+                        request=request, bucket=bucket, prefix_hits=hits
+                    )
+                    break
+                except NoHealthyWorker:
+                    continue
+            if prefill is None:
+                raise NoHealthyWorker("no shared-pool Prefill Worker is available")
+            p = self.pool.connect(prefill).open(request.transfer_id, cancel)
+
+            def release_prefill():
+                nonlocal prefill
+                self.router.release(prefill)
+                prefill = None
+
+            selected_prefill = prefill
+
+            def admit(descriptor, remaining):
+                nonlocal decode
+                try:
+                    node = self.router.acquire_decode(
+                        request=request, bucket=bucket, prefill=selected_prefill
+                    )
+                except NoHealthyWorker as exc:
+                    raise RemoteCapacityError(str(exc)) from exc
+                channel = None
+                try:
+                    if worker_transfer_mode(
+                        node.health
+                    ) != "shared_pool_handoff" or not compatible_history(
+                        selected_prefill.health, node.health
+                    ):
+                        raise RemoteUnavailableError("P/D shared-pool modes or identities differ")
+                    attempt = str(uuid4())
+                    channel = self.pool.connect(node).open(attempt, cancel)
+                    channel.send(
+                        {
+                            "op": "admit_from_shared_pool",
+                            "attempt_id": attempt,
+                            "descriptor": descriptor.to_object(),
+                        },
+                        timeout=min(remaining, self.timeout),
+                    )
+                    reply = response(channel, "admitted", timeout=min(remaining, self.timeout))
+                    if reply.get("transfer_id") != request.transfer_id:
+                        raise ValueError("incorrect shared-pool admission acknowledgment")
+                    decode = node
+                    with self.active_lock:
+                        self.active_routes[request.transfer_id] = (
+                            selected_prefill.worker_id,
+                            node.worker_id,
+                        )
+                    self.router.record(
+                        request.transfer_id, selected_prefill, node, 0, bucket=bucket
+                    )
+                    return channel
+                except BaseException:
+                    if channel is not None:
+                        channel.close()
+                    self.router.release(node)
+                    raise
+
+            yield from stream_shared_pool(
+                request,
+                p,
+                prefill.health["shared_dram"],
+                admit,
+                timeout=self.timeout,
+                queue_timeout=self.handoff_queue_timeout,
+                backoff=self.handoff_backoff,
+                queue_slots=self.handoff_queue_slots,
+                cancel=cancel,
+                timings=timings,
+                on_prefill_done=release_prefill,
+                directory=self._handoff_directory(selected_prefill.health["shared_dram"]),
+            )
+        finally:
+            if p is not None:
+                p.close()
+            self.router.release(prefill)
+            self.router.release(decode)

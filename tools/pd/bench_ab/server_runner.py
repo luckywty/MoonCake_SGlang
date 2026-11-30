@@ -55,9 +55,17 @@ class Config:
     gpu_numa_nodes: tuple | None = None
     cpu_numa_nodes: tuple | None = None
     history_nodes: tuple | None = None
+    worker_cpus: tuple | None = None
+    frontend_cpus: tuple | None = None
     e1_hbm_gib: float = 5.0
     dram_gib: float = 32.0
     hash_workers: int = 2
+    b_transfer_mode: str = "shm_dram"
+    pd_handoff_pin_fraction: float = 0.5
+    pd_handoff_queue_timeout: float = 120.0
+    pd_handoff_backoff_ms: float = 10.0
+    pd_handoff_queue_size: int | None = None
+    pd_stream_workers: int | None = None
     max_running_requests: int = 64
     max_seq_len: int = 9216
     max_prefill_length: int = 8192
@@ -91,7 +99,38 @@ class Config:
         values["dram_gib"] = (
             args.dram_gib if args.dram_gib is not None else (1.0 if args.smoke else 32.0)
         )
+        values["worker_cpus"] = (
+            tuple(tuple(sorted(cpu_list(v))) for v in args.worker_cpus)
+            if args.worker_cpus
+            else None
+        )
+        values["frontend_cpus"] = (
+            tuple(sorted(cpu_list(args.frontend_cpus))) if args.frontend_cpus else None
+        )
         config = cls(**values)
+        if bool(config.worker_cpus) != bool(config.frontend_cpus):
+            raise ValueError("Supply --worker-cpus and --frontend-cpus together")
+        if config.worker_cpus:
+            masks = [set(v) for v in (*config.worker_cpus, config.frontend_cpus)]
+            if (
+                len(config.worker_cpus) != 2
+                or any(not m or min(m) < 0 for m in masks)
+                or any(masks[i] & masks[j] for i in range(3) for j in range(i + 1, 3))
+            ):
+                raise ValueError("Worker/frontend CPU masks must be nonempty and disjoint")
+        if (
+            not math.isfinite(config.pd_handoff_pin_fraction)
+            or not 0 < config.pd_handoff_pin_fraction <= 1
+            or not math.isfinite(config.pd_handoff_queue_timeout)
+            or config.pd_handoff_queue_timeout <= 0
+            or not math.isfinite(config.pd_handoff_backoff_ms)
+            or config.pd_handoff_backoff_ms <= 0
+            or any(
+                v is not None and v < 1
+                for v in (config.pd_handoff_queue_size, config.pd_stream_workers)
+            )
+        ):
+            raise ValueError("Invalid shared-pool handoff queue/pin/executor configuration")
         if len(config.gpus) != 2 or len(set(config.gpus)) != 2:
             raise ValueError("Exactly two distinct physical --gpus are required")
         for nodes in (config.gpu_numa_nodes, config.cpu_numa_nodes):
@@ -144,9 +183,26 @@ def add_arguments(parser):
     parser.add_argument(
         "--history-nodes", help="Default: all allowed memory nodes; independent of relay nodes"
     )
+    parser.add_argument(
+        "--worker-cpus",
+        nargs=2,
+        metavar=("GPU0_CPUS", "GPU1_CPUS"),
+        help="Explicit disjoint CPU lists/ranges; requires --frontend-cpus",
+    )
+    parser.add_argument(
+        "--frontend-cpus", help="CPU list/ranges for both groups' frontends and B hash workers"
+    )
     parser.add_argument("--e1-hbm-gib", type=float)
     parser.add_argument("--dram-gib", type=float)
     parser.add_argument("--hash-workers", type=int, choices=(2, 3, 4), default=2)
+    parser.add_argument(
+        "--b-transfer-mode", choices=("shm_dram", "shared_pool_handoff"), default="shm_dram"
+    )
+    parser.add_argument("--pd-handoff-pin-fraction", type=float, default=0.5)
+    parser.add_argument("--pd-handoff-queue-timeout", type=float, default=120.0)
+    parser.add_argument("--pd-handoff-backoff-ms", type=float, default=10.0)
+    parser.add_argument("--pd-handoff-queue-size", type=int)
+    parser.add_argument("--pd-stream-workers", type=int)
     parser.add_argument("--max-running-requests", type=int, default=64)
     parser.add_argument("--max-seq-len", type=int, default=9216)
     parser.add_argument("--max-prefill-length", type=int, default=8192)
@@ -282,13 +338,25 @@ def detect_topology(config):
     history = list(config.history_nodes or sorted(allowed_mem))
     if not history or not set(history) <= allowed_mem or not set(nodes) <= set(history):
         raise ValueError("History nodes must be allowed and contain both GPU memory nodes")
-    worker_cpus = set().union(*(available[n] for n in cpu_nodes))
+    per_worker = [available[n] for n in cpu_nodes]
+    if config.worker_cpus:
+        per_worker = [list(cpus) for cpus in config.worker_cpus]
+        if any(
+            not set(cpus) <= set(available[n])
+            for cpus, n in zip(per_worker, cpu_nodes, strict=True)
+        ):
+            raise ValueError("Worker CPU mask must belong to its selected CPU NUMA node and cpuset")
+        if not set(config.frontend_cpus) <= allowed:
+            raise ValueError("Frontend CPU mask is outside this cpuset")
+    worker_cpus = set().union(*per_worker)
     return {
         "gpu_nodes": nodes,
         "cpu_nodes": cpu_nodes,
         "history_nodes": history,
-        "worker_cpus": [available[n] for n in cpu_nodes],
-        "frontend_cpus": sorted(allowed - worker_cpus or allowed),
+        "worker_cpus": per_worker,
+        "frontend_cpus": list(config.frontend_cpus)
+        if config.frontend_cpus
+        else sorted(allowed - worker_cpus or allowed),
         "allowed_cpus": sorted(allowed),
         "gpus": snapshot["gpus"],
     }
@@ -348,6 +416,7 @@ def resource_plan(config, geometry, topology, profile):
         directory_socket="/tmp/bench-ab-plan.sock",
         secret="0" * 32,
     )
+    relay_bytes = relay.registered_bytes if config.b_transfer_mode == "shm_dram" else 0
     return {
         "profile": profile,
         "num_pages": pages,
@@ -357,9 +426,10 @@ def resource_plan(config, geometry, topology, profile):
         "history_budget_bytes": int(config.dram_gib * GIB),
         "history_registered_bytes": history.registered_bytes,
         "history_pages": history.capacity,
-        "relay_registered_bytes": relay.registered_bytes,
-        "required_shm_bytes": history.registered_bytes + relay.registered_bytes,
-        "max_registered_bytes": history.registered_bytes + relay.registered_bytes + 65536,
+        "relay_registered_bytes": relay_bytes,
+        "required_shm_bytes": history.registered_bytes + relay_bytes,
+        "max_registered_bytes": history.registered_bytes + relay_bytes + 65536,
+        "b_transfer_mode": config.b_transfer_mode,
         "relay_nodes": nodes,
         "page_bytes": page_bytes,
     }
@@ -566,7 +636,9 @@ class ServerRunner:
             for i, gpu in enumerate(c.gpus):
                 argv = [
                     "numactl",
-                    f"--cpunodebind={topo['cpu_nodes'][i]}",
+                    ("--physcpubind=" + ",".join(map(str, c.worker_cpus[i])))
+                    if c.worker_cpus
+                    else f"--cpunodebind={topo['cpu_nodes'][i]}",
                     f"--membind={topo['gpu_nodes'][i]}",
                     *bridge,
                     "--kind",
@@ -621,7 +693,9 @@ class ServerRunner:
                 "--decode-cpu-numa-nodes",
                 str(topo["cpu_nodes"][1]),
                 "--pd-transfer-backend",
-                "shm_dram",
+                c.b_transfer_mode,
+                "--pd-handoff-pin-fraction",
+                str(c.pd_handoff_pin_fraction),
                 "--pd-shm-numa-nodes",
                 ",".join(map(str, plan["relay_nodes"])),
                 "--pd-dram-cache-mode",
@@ -670,6 +744,12 @@ class ServerRunner:
             ]
             if plan["num_pages"]:
                 launcher += ["--num-pages", str(plan["num_pages"])]
+            if c.worker_cpus:
+                # bind_worker intersects its NUMA CPUs with inherited affinity.
+                # Restrict the launcher too, so every spawned P/D rank inherits
+                # only worker CPUs; the separately launched frontend owns its CPUs.
+                mask = sorted(set().union(*map(set, c.worker_cpus)))
+                launcher = ["numactl", "--physcpubind=" + ",".join(map(str, mask)), *launcher]
             gateway = [
                 *bridge,
                 "--kind",
@@ -691,6 +771,15 @@ class ServerRunner:
                 "--cpus",
                 ",".join(map(str, topo["frontend_cpus"])),
             ]
+            for name in (
+                "pd_handoff_queue_timeout",
+                "pd_handoff_backoff_ms",
+                "pd_handoff_queue_size",
+                "pd_stream_workers",
+            ):
+                value = getattr(c, name)
+                if value is not None:
+                    gateway += ["--" + name.replace("_", "-"), str(value)]
             result = [
                 ("b-cluster", launcher, c.project_repo, list(c.gpus)),
                 ("b-gateway", gateway, c.project_repo, []),
@@ -774,9 +863,12 @@ class ServerRunner:
                         if group == "b":
                             workers = health["workers"]
                             if not workers[1].get("decode_radix_cache") or any(
-                                w.get("transfer_mode") != "shm_dram" for w in workers
+                                w.get("transfer_mode") != self.config.b_transfer_mode
+                                for w in workers
                             ):
-                                raise ValueError("B did not enable shm_dram and D Radix")
+                                raise ValueError(
+                                    "B did not enable the selected transfer mode and D Radix"
+                                )
                             actual_pages = [w["num_pages"] for w in workers]
                         else:
                             actual_pages = []
@@ -875,7 +967,8 @@ async def main_async(args):
             "gpu_nodes": config.gpu_numa_nodes,
             "cpu_nodes": config.cpu_numa_nodes,
             "history_nodes": config.history_nodes,
-            "frontend_cpus": sorted(os.sched_getaffinity(0)),
+            "frontend_cpus": list(config.frontend_cpus or sorted(os.sched_getaffinity(0))),
+            "worker_cpus": config.worker_cpus,
         }
         plan, commands = runner.commands(args.group, args.profile)
         dump_json(

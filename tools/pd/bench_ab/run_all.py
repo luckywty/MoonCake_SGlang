@@ -47,6 +47,8 @@ async def execute(args):
         "started_utc": utc_now(),
         "config": asdict(config),
         "workload": asdict(load),
+        "hardware_profile": getattr(args, "hardware_profile", None),
+        "profile_stage": getattr(args, "stage", None),
         "groups": groups,
         "experiments": experiments,
         "official_sha": OFFICIAL_SHA,
@@ -70,7 +72,8 @@ async def execute(args):
                 "gpu_nodes": config.gpu_numa_nodes,
                 "cpu_nodes": config.cpu_numa_nodes,
                 "history_nodes": config.history_nodes,
-                "frontend_cpus": sorted(os.sched_getaffinity(0)),
+                "frontend_cpus": list(config.frontend_cpus or sorted(os.sched_getaffinity(0))),
+                "worker_cpus": config.worker_cpus,
             }
             manifest["plans"] = {}
             for profile in ("e1", "e2"):
@@ -153,7 +156,7 @@ async def execute(args):
     return {"COMPLETE": 0, "COMPLETE_WITH_FAILURES": 2, "DRY_RUN": 0}.get(manifest["status"], 1)
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     add_arguments(parser)
     add_load_arguments(parser)
@@ -162,7 +165,11 @@ def main():
     parser.add_argument(
         "--output-dir", type=Path, help="Must be a new directory; default unique /tmp path"
     )
-    sys.exit(asyncio.run(execute(parser.parse_args())))
+    return parser
+
+
+def main():
+    sys.exit(asyncio.run(execute(build_parser().parse_args())))
 
 
 if __name__ == "__main__":

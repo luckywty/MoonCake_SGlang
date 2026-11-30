@@ -1,12 +1,22 @@
 # 官方 Mini-SGLang 与共享 KV P/D 的实机 A/B
 
-仅有两组，不包含 A2/B2。所有实验代码在本目录，核心引擎、Scheduler、KV Cache 和生产控制协议均不修改。
+新服务器（EPYC 7543、两张 24 GiB 4090、GPU NUMA 2/0）的实测配置与
+`run_4090_24g.py` 冒烟/摸底/主档入口见 [新服务器实验设计](SERVER_4090_24G.md)。
+
+仅有两组，不包含 A2/B2。压测脚本本身不运行时修改推理引擎、Scheduler、KV Cache 或生产控制协议。
 模型始终从 `--model-path` 指定的现有挂载目录加载；不下载、不复制权重。
 
 | 组 | 推理与前端 | 执行和缓存 |
 |---|---|---|
 | A | 官方 `9a91cfafe754aa85daee49998176275667eb58f2`；每 GPU 一个原始 TP=1 Scheduler；异步 DP HTTP/SSE 代理 | BF16、`fi`、page-size 16、eager、GPU Radix；代理支持 least-inflight/round-robin |
 | B | 当前项目 GPU0=P、GPU1=D；生产 Launcher/WorkerService；真实 RoutedPDClient | `shm_dram + shared_shm`、D GPU Radix 开启、`cache_aware/balanced`、eager |
+
+新增 `--b-transfer-mode shared_pool_handoff` 可显式将 B 切到 P→共享池→D 模式，
+取消 D 提前 reserve 和逐层 relay；默认仍为 `shm_dram`。完整流程、五段计时和
+独立启动命令见 [共享池交接文档](../../../docs/pd/shared_pool_handoff.md)。
+总控另接受 `--pd-handoff-pin-fraction`、`--pd-handoff-queue-timeout`、
+`--pd-handoff-backoff-ms`、`--pd-handoff-queue-size`、`--pd-stream-workers`。
+模式保存在 run.json 并显示于报告，不能把不同模式的结果混作同一配置。
 
 ## 为什么需要 token_server.py
 
@@ -47,12 +57,10 @@ export PATH="/root/.venv/bin:/usr/local/cuda/bin:$PATH"
 PYTHONDONTWRITEBYTECODE=1 /root/.venv/bin/python tools/pd/bench_ab/run_all.py \
   --model-path /root/fshare/models/Qwen/Qwen3-8B \
   --official-repo /tmp/minisgl-official-9a91cfaf \
-  --gpu-numa-nodes 3,4 --cpu-numa-nodes 0,4 \
-  --history-nodes 0,1,2,3,4,5,6,7 \
   --experiments e0,e1,e2 --groups a,b --smoke
 ```
 
-NUMA 参数是该服务器先前拓扑的示例。`--gpu-numa-nodes` 是对真实 sysfs 结果的断言，不伪造 GPU 身份；
+`--gpu-numa-nodes` 是对真实 sysfs 结果的断言，不伪造 GPU 身份；不要复制旧机器的节点编号。
 未提供时自动探测。CPU 未指定时选择 cpuset 内可用节点；历史池默认使用允许的内存节点。
 
 若 `--official-repo` 不存在，使用本地 Git 对象创建固定提交的 detached worktree，仅导出代码，不联网。
@@ -104,10 +112,16 @@ E1 的 16 路不同上下文可能超过单 D 的 5 GiB 容量。容量失败原
 本实验同时开启 B 的 D GPU Radix 与共享历史池，收益应结合恢复计数解释，不能全部归因为 DRAM。
 
 E2 不传 `--num-pages`，两组使用各自引擎默认 HBM 配额，并记录实际分配页数。
-先热身背景 batch 和长输入，再等所有背景流收到首 token，开启固定 Poisson 注入窗口。
+先热身背景 batch 和长输入，再等所有背景流收到第 2 个 token，开启固定 Poisson 注入窗口；
+这能确保 B 的 D 已完成交接并开始 Decode。
 12 个背景 lane 各保持一个 512/512 请求并在结束后立即续接；每 lane 使用相同固定输入，
 完成请求数可以随系统速度变化。突发到达时刻、长度与输入 IDs 对 A/B 固定，不随响应完成速度调整。
 窗口结束后停止新增请求并排空所有已提交请求。背景 lane 失败后不偷偷替换，记录 `background_broken`。
+
+可用 `--prefix-count`、`--background-streams` 调整工作集和背景 lane 数；
+`--burst-qps 0,...` 增加无突发背景基线；`--background-ready-tokens 2` 要求每 lane
+收到第二个 token 才启动注入（现在默认如此）。通用入口原有负载尺寸和预算保留，
+新机专用入口显式使用新配置。
 
 ## E0 与生命周期
 

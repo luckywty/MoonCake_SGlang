@@ -16,7 +16,9 @@ from .protocol import _array, _int, _load, _object, _token, _wire, check_transfe
 
 MAX_CONTROL_BYTES = 8 * 1024 * 1024
 
-'''定义控制消息的收发规则、超时和取消机制'''
+"""定义控制消息的收发规则、超时和取消机制"""
+
+
 class CancelledError(InterruptedError):
     pass
 
@@ -102,8 +104,8 @@ class Channel:
             self.cancel,
         )
 
-    def receive(self) -> dict:
-        deadline = time.monotonic() + self.timeout
+    def receive(self, *, timeout=None) -> dict:
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         length = struct.unpack("!Q", read_bytes(self.socket, 8, deadline, self.cancel))[0]
         if length > MAX_CONTROL_BYTES:
             raise ValueError("control message exceeds size limit")

@@ -207,11 +207,30 @@ def raw_transport(kind="ok"):
             events.append(("data: " + json.dumps(item) + "\n\n").encode())
         if kind == "late":
             events.append(b'data: {"error":"late retirement failure"}\n\n')
+        if kind == "timings":
+            events.append(b'data: {"pd_timings":{"t_p_prefill":0.1,"t_proxy_d_queue":0.2}}\n\n')
         if kind != "eof":
             events.append(b"data: [DONE]\n\n")
         yield Reply(events)
 
     return transport
+
+
+def test_timing_event_is_recorded_without_counting_an_extra_token():
+    result = asyncio.run(
+        measure(
+            "http://mock",
+            Job("timings", [1, 2], 3),
+            group="b",
+            experiment="e1",
+            level="4",
+            phase="measure",
+            origin=0,
+            transport=raw_transport("timings"),
+        )
+    )
+    assert result["ok"] and result["output_tokens"] == 3
+    assert result["t_p_prefill"] == 0.1 and result["t_proxy_d_queue"] == 0.2
 
 
 @pytest.mark.parametrize("group", ["a", "b"])
