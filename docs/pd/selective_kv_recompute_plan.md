@@ -1,6 +1,9 @@
 # Mini-SGLang 非前缀 KV 复用与选择性重计算实现方案
 
-状态：P0 已交付，用户确认 4090 探针后授权 P1 离线原型；尚未接入在线执行路径。更新日期：2026-12-02（Asia/Shanghai）。
+状态：P0/P1/P2 已交付；用户审阅 RTX 4090 实测后明确授权的 P2 索引与目录基础设施保持默认关闭。
+P1 质量仍为 `UNASSESSED`；用户进一步明确授权 P3，其默认关闭单请求服务实现及 CPU 回归已交付，
+双 GPU 功能验收待运行。
+更新日期：2026-12-02（Asia/Shanghai）。P3 现有入口与验收边界见 [P3 说明](selective_kv_recompute_p3.md)。
 代码基线：`main / 7a227729e60f1e49edf19d61ef247be5aa3c16fa`。
 
 本方案在当前单机共享 KV 池架构中接入 CacheBlend 类能力：从准确计算产生的历史 KV 中寻找
@@ -10,8 +13,9 @@
 
 首版采用默认关闭的独立功能开关、请求级近似状态和请求专用交接页。普通请求继续使用
 现有准确前缀缓存、D Radix 和交接协议；融合请求不向准确缓存发布新增 KV。
-P0 仅交付独立的 config/types/reference、CPU 测试和 FlashInfer GPU 探针；在线融合、新目录 RPC、
-capabilities 和 CLI 仍属后续提案，不能直接用于当前版本。
+P0 交付独立的 config/types/reference、CPU 测试和 FlashInfer GPU 探针，P1 交付单卡离线原型。
+P2 增加独立目录扩展 RPC，不改变 P/D v1；在线融合、capabilities 和服务 CLI 仍属后续提案。
+P2 的具体接口和当前边界见 [P2 说明](selective_kv_recompute_p2.md)。
 
 ## 1 目标与交付范围
 
@@ -82,8 +86,9 @@ LMCache 的本地参考版本为 `dev / 952ac99251237e158f4ca1573df64a15cfac8989
 ## 4 模块与接口分工
 
 P0 已交付前三个 Python 模块、参考测试及独立探针。P1 新增离线 executor/attention/runtime 和
-单卡微基准，不修改现有运行时；下表其余在线模块仍属后续设计。P2/P3 受第 13 节的远端实机
-净收益门禁和用户确认约束，P1 当前支持范围以单独说明为准。
+单卡微基准，不修改现有运行时；P2 增加默认关闭的内容索引、目录 mixin 和源读释放控制器。
+其余在线模块仍属后续设计。P3 受第 13 节的远端实机门禁和用户单独授权约束，
+P1 当前支持范围以单独说明为准，P2 工程授权不等于 P1 质量已达标。
 
 | 拟新增位置 | 职责与边界 |
 |---|---|
@@ -97,7 +102,8 @@ P0 已交付前三个 Python 模块、参考测试及独立探针。P1 新增离
 | `python/minisgl/recompute/runtime.py` | P1 离线单模型、私有 KV 池、本地权重和有屏障的素材恢复 |
 | `python/minisgl/disagg/fragment_index.py` | 有界内容索引、逐 token 确认、候选排序和失效；查询结果仅为 Hint |
 | `python/minisgl/disagg/fragment_protocol.py` | 片段元数据和目录 RPC 的版本化契约 |
-| `python/minisgl/disagg/fragment_copy.py` | 素材范围读取、原位置到目标位置映射和 re-RoPE；复用有界 staging 思路 |
+| `python/minisgl/disagg/fragment_copy.py` | P2 已提供源 H2D 完成后的异步释放控制器；GPU 范围读取、re-RoPE 和 scatter 尚待后续阶段 |
+| `python/minisgl/disagg/shared_fragment_directory.py` | P2 opt-in 目录 mixin；准确素材登记、原子 claim、源计费及失效 |
 | `python/minisgl/disagg/recompute_service.py` | 请求状态机、额度、目录 future、取消与诊断，接入 WorkerService |
 
 既有文件的修改分工：
@@ -345,8 +351,8 @@ P1 必须使用独立阶段上下文视图：为 early/check/partial 构造新�
 
 ## 8 共享池与协议扩展
 
-本节为 P2/P3 后续设计。未经用户确认 P1 的远端 4090 质量与净收益结果，不修改
-`shared_handoff_directory.py`、`shared_dram_directory.py` 或 `pool_handoff_protocol.py`。
+本节保留 P2/P3 的目标契约。用户已分别明确授权默认关闭的 P2 和 P3 工程实现，三个目录/协议
+文件的开发冻结按该授权解除；P1 的有标签质量状态不因工程推进自动变为通过。
 
 ### 8.1 请求专用完整页
 
@@ -546,7 +552,7 @@ P2 内容索引、目录、临时整页
 |---|---|---|
 | P0 已交付 | 默认关闭的 config/types、确定性 CPU reference、核心测试、独立 fa2 packed mask GPU 探针及说明，完整 CPU 回归 | 用户已提供并确认远端 4090 探针，授权进入 P1 |
 | P1 单卡硬门禁 | 不接目录/协议的 Qwen3-8B 单请求 GPU 原型，以及 4090 单卡质量和 TTFT 净收益微基准 | 实际 fa2 支持、全选数值对照、原素材不变、阶段视图恢复通过；计入全部额外成本后净收益为正且质量达标；远端结果经用户确认 |
-| P2 索引与目录 | 准确素材登记、有界页对齐内容索引、原子 claim、联合计费、源水位诊断、临时整页与故障回收 | 只能在 P1 硬门禁确认后启动；CPU 真 SHM/目录及多进程测试通过，普通路径不退化 |
+| P2 索引与目录 | 准确素材登记、有界页对齐内容索引、原子 claim、联合计费、源水位诊断、临时整页与故障回收 | 本次用户明确授权工程实施；保持默认关闭，CPU 真 SHM/目录及多进程测试通过，普通路径不退化；不据此自动放行 P3 |
 | P3 协议与端到端交接 | v2 描述符、capabilities 协商、最终 KV D2H、adopt、D 私有安装、全部缓存隔离点 | 只能在 P1 硬门禁确认后且 P2 契约就绪后启动；双 GPU 生命周期 smoke 和准确路径污染回归通过 |
 | P4 组批 | 多融合请求 whole-prompt batch、逐请求选择与取消、普通请求公平调度 | 并发和容量回归通过，实际 batch、D 并发和额外搬运可解释 |
 | P5 系统验收 | 新非前缀负载、比例/检查层扫描、重复运行、CPU/GPU 分段及质量报告 | 质量达到预先确定的阈值，报告净收益和退化，不筛掉过载档 |
@@ -555,6 +561,14 @@ P2 内容索引、目录、临时整页
 未经用户确认 P1 的实机结果，禁止修改 `shared_handoff_directory.py`、
 `shared_dram_directory.py` 和 `pool_handoff_protocol.py`。探针通过只代表后端能力已确认，
 不等于模型质量或完整 TTFT 净收益已通过，也不构成启动 P2/P3 的授权。
+
+2026-12-02 用户在讨论 P1 RTX 4090 合成实验的收益与退化后，明确要求实施 P2。
+本次以该指令授权建设默认关闭的索引/目录基础设施，允许修改两个目录文件；不把它解释为
+有标签任务质量已通过。`pool_handoff_protocol.py` 继续保持 v1，P3 未授权。
+原先的自动晋级质量/净收益门禁不因 P2 工程开发而改写。
+
+随后用户明确要求“现在开始 P3”，授权 v2 协议、能力协商、单请求 P/D 服务路径和缓存隔离的
+默认关闭实现。P3 的本地完成不等于双 GPU smoke 或质量/性能验收；P4 未授权。
 
 ### 13.1 本轮 P0 已实现的边界
 
@@ -625,7 +639,33 @@ kernel 不构成净收益。单卡微基准将 TTFT 定义为同主机请求输�
 
 每项行为修改先建立参考/回归，再实现并保留失败到通过的证据。P0/P1 均不接入现有线上执行路径。
 P1 只提供显式启用的离线执行器和基准；用户选择先提供可配置策略，未指定策略时不自动判定达标。
-真实模型质量和净收益仍待远端实测，不以 CPU/mock 结果替代任一远端门禁；P2/P3 尚未授权。
+P1 交付时尚未获准实施 P2/P3。随后用户提供 RTX 4090 的 `96c5537` 合成运行与原始样本，
+观察到长输入高覆盖收益以及短输入/低覆盖退化，但没有冻结有标签任务策略，质量仍为 UNASSESSED。
+当前仅 P2 默认关闭基础设施获得用户明确授权，P3 仍未授权；不以 CPU/mock 结果替代远端门禁。
+
+### 13.4 P2 默认关闭基础设施
+
+本阶段新增有界 256-token 源块/16-token 目标匹配索引、准确 READY 源登记、原子素材/输出
+准入、源与交接联合计费及阻塞诊断、临时整页全生命周期、独立源 H2D 完成释放控制器，
+以及保留原 seq/回执语义的本机目录扩展 RPC。详细契约与验证记录见
+[selective_kv_recompute_p2.md](selective_kv_recompute_p2.md)。
+
+目录功能默认关闭，没有 launcher 开关、WorkerService/Scheduler 接入或 v2 P/D 描述符。
+素材 GPU 恢复和准确缓存的全部服务发布隔离仍待后续阶段；P2 返回值不能直接交给当前在线 D。
+完成 P2 后停止，不自动开始 P3、推送 GitHub 或部署服务器。
+
+本轮完整 CPU 回归实测：`946 passed, 19 skipped, 117 subtests passed in 88.85s`，
+日志 `/tmp/minisgl-recompute-p2-20261202-cpu-final.log`；不构成 GPU/质量/性能验收。
+
+### 13.5 P3 显式授权的单请求交接
+
+P3 在用户后续授权后实现：严格 v2 与独立诊断 schema、P/代理/D/目录能力协商、源 H2D 提前
+释放、借用已有权重的单请求 h=0 执行、最终私有 KV 交接、D 私有安装及准确缓存发布隔离。
+新增参数与待远端执行的双 GPU smoke 见 [P3 说明](selective_kv_recompute_p3.md)。
+v1 解析和旧传输兼容性继续回归，原 E0/E1/E2 保持独立，不自动开始 P4 或推送部署。
+
+本轮完整 CPU 回归实测：`1037 passed, 19 skipped, 117 subtests passed in 85.70s`，日志
+`/tmp/minisgl-recompute-p3-20261202-cpu-final.log`。P3 工程实现完成不等于 GPU 功能或质量通过。
 
 ## 14 实验设计与发布条件
 

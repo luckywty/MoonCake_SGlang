@@ -80,6 +80,8 @@ def parser():
 
     add_handoff_client_args(p)
     p.add_argument("--pd-handoff-pin-fraction", type=float, default=0.5)
+    p.add_argument("--pd-enable-selective-recompute", action="store_true")
+    p.add_argument("--pd-recompute-workspace-mib", type=int, default=512)
     p.add_argument("--pd-dram-cache-mode", choices=("private", "shared_shm"), default="private")
     p.add_argument(
         "--pd-shared-dram-numa-bytes", help="JSON per-node budgets within host-wide cache bytes"
@@ -220,6 +222,9 @@ def worker_command(spec, args, worker_args):
     ]
     if spec.role == "decode" and getattr(args, "disaggregation_decode_enable_radix_cache", False):
         command.append("--disaggregation-decode-enable-radix-cache")
+    if getattr(args, "pd_enable_selective_recompute", False):
+        command += ["--pd-enable-selective-recompute", "--pd-recompute-workspace-mib",
+                    str(args.pd_recompute_workspace_mib)]
     if spec.dram_port is not None:
         command += ["--pd-dram-port", str(spec.dram_port)]
         if spec.rdma_device:
@@ -296,6 +301,7 @@ class ClusterSupervisor:
         if getattr(self.args, "pd_dram_cache_mode", "private") == "shared_shm" and self.specs:
             from .shared_dram_directory import SharedDramDirectory, SharedDramServer
             from .shared_dram_pool import SharedDramPool
+            from .fragment_index import FragmentIndexConfig
 
             self.history_pool = SharedDramPool(self.args.shared_history_manifest, create=True)
             self.history_server = SharedDramServer(
@@ -303,6 +309,9 @@ class ClusterSupervisor:
                     self.history_pool,
                     policy=self.args.shared_history_policy,
                     handoff_pin_fraction=self.args.pd_handoff_pin_fraction,
+                    fragment_config=FragmentIndexConfig(
+                        enabled=getattr(self.args, "pd_enable_selective_recompute", False)
+                    ),
                 )
             )
         if self.args.pd_transfer_backend == "shm_dram" and self.specs:
@@ -474,6 +483,12 @@ def main(argv=None):
     args.dram_remote_enabled = "--pd-dram-remote-pull" in worker_args
     try:
         routing = policy_config(args)
+        if args.pd_enable_selective_recompute and (
+            args.pd_transfer_backend != "shared_pool_handoff"
+            or args.pd_dram_cache_mode != "shared_shm"
+            or args.pd_recompute_workspace_mib < 1
+        ):
+            raise ValueError("selective recompute requires shared_pool_handoff/shared_shm and workspace")
         if (
             not math.isfinite(args.pd_handoff_pin_fraction)
             or not 0 < args.pd_handoff_pin_fraction <= 1

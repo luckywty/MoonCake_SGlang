@@ -99,6 +99,8 @@ class CacheManager:
 
 
     def cache_req(self, req: Req, *, finished: bool, rebind: bool = False) -> None:
+        if req.cache_policy != "EXACT":
+            raise ValueError("REQUEST_ONLY KV cannot be published or rebound as an accurate prefix")
         # ==================================== valid cache region ====================================
         # [0, req.cached_len)                       This part is valid for attention kernel read/write.
         # [0, old_handle.cached_len)                This part is in the prefix cache before prefill.

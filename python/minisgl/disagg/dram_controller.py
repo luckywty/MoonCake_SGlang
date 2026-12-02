@@ -142,6 +142,9 @@ class DramController:
         state, req = ctx.dram, ctx.req
         if state is None or req is None or state.terminal:
             return True
+        if (getattr(ctx, "cache_policy", "EXACT") != "EXACT"
+                or getattr(req, "cache_policy", "EXACT") != "EXACT"):
+            return state.pending_writes == 0
         end = req.cached_len // self.page * self.page
         if end <= state.cursor:
             return True

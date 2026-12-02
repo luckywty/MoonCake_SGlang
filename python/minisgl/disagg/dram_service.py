@@ -140,6 +140,9 @@ class DramServiceMixin(SharedDramServiceMixin):
         return {"status": "cache_miss"}
 
     def _stage_dram_live(self, ctx):
+        if (getattr(ctx, "cache_policy", "EXACT") != "EXACT"
+                or getattr(getattr(ctx, "req", None), "cache_policy", "EXACT") != "EXACT"):
+            return  # Prompt and all later Decode pages inherit the request's policy.
         if getattr(self, "pool_handoff", False) and self.is_prefill:
             return  # Mandatory handoff writes own P's grants and CUDA fences.
         if (
@@ -495,7 +498,8 @@ class DramServiceMixin(SharedDramServiceMixin):
             return True
         if ctx.session.cancelled.is_set():
             self.dram_pool.finish(ctx.request.transfer_id, success=False)
-        elif ctx.success:
+        elif (ctx.success and getattr(ctx, "cache_policy", "EXACT") == "EXACT"
+              and getattr(ctx.req, "cache_policy", "EXACT") == "EXACT"):
             try:
                 if not self.dram_controller.offload(ctx):
                     return False

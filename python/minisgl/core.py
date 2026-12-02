@@ -34,8 +34,11 @@ class Req:
     uid: int
     sampling_params: SamplingParams
     cache_handle: BaseCacheHandle
+    cache_policy: Literal["EXACT", "REQUEST_ONLY"] = "EXACT"
 
     def __post_init__(self) -> None:
+        if self.cache_policy not in ("EXACT", "REQUEST_ONLY"):
+            raise ValueError("unsupported request cache policy")
         assert self.input_ids.is_cpu
         self.device_len = len(self.input_ids)
         self.max_device_len = len(self.input_ids) + self.output_len

@@ -1,9 +1,8 @@
-"""Isolated TP=1, eager, whole-prompt Qwen3 P1 execution.
+"""Isolated TP=1, eager, whole-prompt Qwen3 execution.
 
-No scheduler, service, directory or protocol calls this module. One offline
-process owns the model, context and private KV slots; source material is
-restored by the benchmark before ``forward``. Only explicit construction
-enables the prototype. It never mutates a serving Batch or Req in place.
+The P1 benchmark and opt-in P3 serving driver explicitly borrow one model,
+context and private KV slots. Their caller restores source material before
+``forward``. The executor never mutates a serving Batch or Req in place.
 """
 
 from __future__ import annotations
@@ -54,8 +53,8 @@ def make_stage_batch(
 def bind_stage_context(ctx: Context, batch: Batch, backend=None):
     """Temporarily bind a distinct Context; always restore the exact prior one.
 
-    This helper is intentionally restricted to the serial offline prototype.
-    It is not a concurrent serving context mechanism. Shared resource objects
+    This helper requires a serial Engine owner, including the opt-in P3
+    single-request driver. It is not a concurrent context mechanism. Resources
     are borrowed, but the original Context's Batch binding is never changed.
     """
     previous = core.get_global_ctx()

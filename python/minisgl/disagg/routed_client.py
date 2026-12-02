@@ -239,6 +239,7 @@ class RoutedPDClient(PDClient):
         request_id=None,
         prepared_prefix=None,
         timings=None,
+        recompute_policy=None,
     ):
         request_id = request_id or str(uuid4())
         with self.active_lock:
@@ -254,6 +255,7 @@ class RoutedPDClient(PDClient):
                 request_id=request_id,
                 prepared_prefix=prepared_prefix,
                 timings=timings,
+                recompute_policy=recompute_policy,
             )
         finally:
             with self.active_lock:
@@ -270,6 +272,7 @@ class RoutedPDClient(PDClient):
         request_id=None,
         prepared_prefix=None,
         timings=None,
+        recompute_policy=None,
     ):
         self.start()
         request = StartRequest(
@@ -289,10 +292,14 @@ class RoutedPDClient(PDClient):
         if cancel is not None and cancel.is_set():
             raise InterruptedError("request cancelled")
         modes = {worker_transfer_mode(n.health) for n in self.pool.healthy("prefill")}
+        if recompute_policy is not None and modes != {"shared_pool_handoff"}:
+            raise ValueError("selective recompute requires shared_pool_handoff")
         if "shared_pool_handoff" in modes:
             if len(modes) != 1:
                 raise ValueError("shared_pool_handoff cannot mix with reserve-first P Workers")
-            yield from self._stream_pool_bound(request, cancel, prepared_prefix, timings)
+            yield from self._stream_pool_bound(
+                request, cancel, prepared_prefix, timings, recompute_policy=recompute_policy
+            )
             return
         p = d = None
         held_prefill = held_decode = None
@@ -347,8 +354,9 @@ class RoutedPDClient(PDClient):
                     self.router.release(held_prefill)
                     self.router.release(held_decode)
 
-    def _stream_pool_bound(self, request, cancel, prepared_prefix, timings):
+    def _stream_pool_bound(self, request, cancel, prepared_prefix, timings, *, recompute_policy=None):
         from .pool_handoff_client import stream_shared_pool
+        from .pool_handoff_protocol import require_recompute_capabilities
         from .shared_dram_routing import compatible_history
 
         prefill = decode = p = None
@@ -364,6 +372,17 @@ class RoutedPDClient(PDClient):
                     continue
             if prefill is None:
                 raise NoHealthyWorker("no shared-pool Prefill Worker is available")
+            decode_capabilities = None
+            if recompute_policy is not None:
+                require_recompute_capabilities(prefill.health.get("handoff_capabilities"))
+                candidates = [node for node in self.pool.healthy("decode")
+                              if worker_transfer_mode(node.health) == "shared_pool_handoff"
+                              and compatible_history(prefill.health, node.health)]
+                if not candidates:
+                    raise RemoteUnavailableError("no compatible recompute Decode Worker")
+                for node in candidates:
+                    require_recompute_capabilities(node.health.get("handoff_capabilities"))
+                decode_capabilities = candidates[0].health["handoff_capabilities"]
             p = self.pool.connect(prefill).open(request.transfer_id, cancel)
 
             def release_prefill():
@@ -389,6 +408,8 @@ class RoutedPDClient(PDClient):
                         selected_prefill.health, node.health
                     ):
                         raise RemoteUnavailableError("P/D shared-pool modes or identities differ")
+                    if recompute_policy is not None:
+                        require_recompute_capabilities(node.health.get("handoff_capabilities"))
                     attempt = str(uuid4())
                     channel = self.pool.connect(node).open(attempt, cancel)
                     channel.send(
@@ -431,6 +452,9 @@ class RoutedPDClient(PDClient):
                 timings=timings,
                 on_prefill_done=release_prefill,
                 directory=self._handoff_directory(selected_prefill.health["shared_dram"]),
+                recompute_policy=recompute_policy,
+                prefill_capabilities=selected_prefill.health.get("handoff_capabilities"),
+                decode_capabilities=decode_capabilities,
             )
         finally:
             if p is not None:

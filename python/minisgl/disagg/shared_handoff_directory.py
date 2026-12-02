@@ -28,6 +28,10 @@ class HandoffLease:
     ready: bool = False
     released: bool = False
     readers: set = field(default_factory=set)
+    cache_policy: str = "EXACT"
+    page_kinds: tuple = ()
+    recompute_policy_version: int = 0
+    prompt_ids: tuple = ()
 
 
 class HandoffDirectoryMixin:
@@ -38,6 +42,8 @@ class HandoffDirectoryMixin:
         "handoff_claim",
         "handoff_release",
         "handoff_read_done",
+        "handoff_claim_v2",
+        "handoff_capabilities",
     }
 
     def _init_handoffs(self, fraction):
@@ -74,8 +80,13 @@ class HandoffDirectoryMixin:
         with self.lock:
             if transfer_id in self.handoff_ids:
                 raise ValueError("duplicate shared-pool handoff")
-            if self.handoff_reserved + size > self.handoff_limit:
+            if self.handoff_reserved + size + self.fragment_source_reserved > self.handoff_limit:
+                if self.handoff_reserved + size <= self.handoff_limit:
+                    self._fragment_source_busy(owner, transfer_id)
+                else:
+                    self._fragment_wait_end(owner, transfer_id)
                 return {"status": "busy"}
+            self._fragment_wait_end(owner, transfer_id)
             existing = [self.entries.get(key) for key in keys]
             if any(e is not None and e.state != READY for e in existing):
                 return {"status": "busy"}
@@ -106,7 +117,8 @@ class HandoffDirectoryMixin:
                     self.temporary_pages += 1
                 token = uuid4().hex
                 record = HandoffLease(
-                    transfer_id, owner, tuple(pages), tuple(grants), tail, tail_tokens
+                    transfer_id, owner, tuple(pages), tuple(grants), tail, tail_tokens,
+                    page_kinds=("EXACT_HISTORY",) * len(pages),
                 )
                 self.handoffs[token] = record
                 self.handoff_ids[transfer_id] = token
@@ -159,6 +171,61 @@ class HandoffDirectoryMixin:
             return True
 
     def claim_handoff(self, token, owner, transfer_id, pages, tail):
+        """Claim legacy exact output; v1 cannot import request-only KV."""
+        with self.lock:
+            record = self.handoffs.get(token)
+            if record is not None and record.cache_policy != "EXACT":
+                raise ValueError("request-only KV requires a v2 handoff claim")
+            return self._claim_handoff(token, owner, transfer_id, pages, tail)
+
+    def handoff_capabilities(self):
+        from .pool_handoff_protocol import HandoffCapabilities
+
+        return HandoffCapabilities.for_recompute(self.fragment_config.enabled).to_object()
+
+    def claim_handoff_v2(self, token, owner, descriptor):
+        """Validate provenance against the grant before adding any D reader.
+
+        The descriptor cannot relabel a REQUEST_TEMP page as exact, change the
+        original Prompt, or claim another model/layout/pool under the same token.
+        No input metadata is used to change the directory record's policy.
+        """
+        from dataclasses import asdict
+
+        from .pool_handoff_protocol import HandoffDescriptorV2, require_recompute_capabilities
+        from .prefix_hash import PrefixHashSpec
+
+        require_recompute_capabilities(self.handoff_capabilities())
+        if isinstance(descriptor, HandoffDescriptorV2):
+            descriptor = descriptor.to_object()
+        desc = HandoffDescriptorV2.from_object(descriptor)
+        with self.lock:
+            record = self.handoffs.get(token)
+            manifest = self.pool.manifest
+            domain = PrefixHashSpec.from_layout(asdict(desc.layout), manifest.cache_namespace).domain_id
+            if (record is None or desc.handoff_pin_token != token
+                    or desc.pool != manifest.name or desc.host_id != manifest.host_id
+                    or desc.domain_id != self.domain_id or domain != self.domain_id
+                    or desc.layout.page_size != manifest.page_size
+                    or desc.layout.page_size * desc.layout.bytes_per_token != manifest.page_bytes
+                    or desc.cache_policy != record.cache_policy
+                    or desc.page_kinds != record.page_kinds
+                    or desc.recompute_policy_version != record.recompute_policy_version
+                    or (record.prompt_ids and desc.request.prompt_ids != record.prompt_ids)
+                    or desc.tail_tokens != record.tail_tokens):
+                raise ValueError("v2 handoff provenance differs from directory grant")
+            actual = tuple("REQUEST_TEMP" if entry.temporary else "EXACT_HISTORY"
+                           for entry in record.pages)
+            if (actual != desc.page_kinds
+                    or (record.tail is not None and not record.tail.temporary)):
+                raise ValueError("v2 handoff page kinds differ from physical grant")
+            return self._claim_handoff(
+                token, owner, desc.request.transfer_id,
+                [page.to_object() for page in desc.pages],
+                desc.tail.to_object() if desc.tail else None,
+            )
+
+    def _claim_handoff(self, token, owner, transfer_id, pages, tail):
         with self.lock:
             record = self.handoffs.get(token)
             if (
@@ -184,9 +251,10 @@ class HandoffDirectoryMixin:
     def _finish_handoff(self, token, record):
         if not record.released or record.readers:
             return
-        if record.tail is not None:
-            self._drop(record.tail)
-            self.temporary_pages -= 1
+        for entry in (*record.pages, *((record.tail,) if record.tail else ())):
+            if entry.temporary:
+                self._drop(entry)
+                self.temporary_pages -= 1
         self.handoff_reserved -= len(record.pages) + bool(record.tail)
         del self.handoffs[token]
         self.handoff_ids.pop(record.transfer_id, None)
@@ -235,6 +303,17 @@ class HandoffDirectoryMixin:
 
     def handoff_rpc(self, owner, msg):
         op = msg["op"]
+        if op == "handoff_capabilities":
+            if set(msg) - {"op", "seq"}:
+                raise ValueError("invalid handoff capabilities fields")
+            return self.handoff_capabilities()
+        if op == "handoff_claim_v2":
+            if set(msg) != {"op", "seq", "descriptor"}:
+                raise ValueError("invalid v2 handoff claim fields")
+            descriptor = msg["descriptor"]
+            if not isinstance(descriptor, dict):
+                raise ValueError("invalid v2 handoff descriptor")
+            return self.claim_handoff_v2(descriptor.get("handoff_pin_token"), owner, descriptor)
         if op == "handoff_begin":
             return self.begin_handoff(
                 msg["transfer_id"],

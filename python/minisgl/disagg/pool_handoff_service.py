@@ -11,13 +11,15 @@ from minisgl.scheduler.utils import PendingReq
 
 from .control import StartRequest
 from .pool_handoff_copy import PoolCopyTask
-from .pool_handoff_protocol import HandoffDescriptor
+from .pool_handoff_protocol import HandoffDescriptor, HandoffDescriptorV2, parse_handoff_descriptor
+from .recompute_protocol import RECOMPUTE_PREFILL_OP
+from .recompute_service import RecomputeServiceMixin
 from .protocol import check_transfer_id
 from .shared_dram_pool import SharedPage
 from .transfer import TransferBackendUnavailable, TransferCapacityError
 
 
-class PoolHandoffServiceMixin:
+class PoolHandoffServiceMixin(RecomputeServiceMixin):
     def _pool_rpc(self, ctx, op, **data):
         ctx.pool_rpc_op = op
         ctx.pool_future = self.dram_pool.submit(self.dram_pool.client.call, op, **data)
@@ -26,8 +28,13 @@ class PoolHandoffServiceMixin:
         from .service import RequestContext
 
         descriptor = None
+        policy = None
         if self.is_prefill:
-            if set(message) != {"op", "request"} or message["op"] != "prefill_to_shared_pool":
+            if message.get("op") == RECOMPUTE_PREFILL_OP:
+                if set(message) != {"op", "request", "policy"}:
+                    raise ValueError("invalid selective recompute request")
+                policy = self._check_recompute_request(message["policy"])
+            elif set(message) != {"op", "request"} or message["op"] != "prefill_to_shared_pool":
                 raise ValueError("shared-pool Prefill requires prefill_to_shared_pool")
             request = StartRequest.from_object(message["request"])
             attempt = request.transfer_id
@@ -37,7 +44,10 @@ class PoolHandoffServiceMixin:
                 or message["op"] != "admit_from_shared_pool"
             ):
                 raise ValueError("shared-pool Decode requires admit_from_shared_pool")
-            descriptor = HandoffDescriptor.from_object(message["descriptor"])
+            descriptor = parse_handoff_descriptor(message["descriptor"])
+            if descriptor.version == 2:
+                if not self.recompute_enabled:
+                    raise ValueError("v2 shared-pool Decode is disabled")
             request, attempt = descriptor.request, message["attempt_id"]
             check_transfer_id(attempt)
             if (
@@ -70,15 +80,31 @@ class PoolHandoffServiceMixin:
         ctx.pool_future = ctx.pool_task = ctx.pool_token = None
         ctx.pool_claimed = False
         ctx.pool_metrics = {}
+        ctx.recompute_policy = policy
+        ctx.fragment_grant = ctx.fragment_release = None
+        ctx.recompute_diagnostics = {"version": 1}
+        if descriptor is not None and descriptor.version == 2:
+            ctx.cache_policy = descriptor.cache_policy
         self.contexts[session], self.by_uid[ctx.uid] = ctx, ctx
         if self.is_prefill:
             self.recent.append(request.transfer_id)
             ctx.dram = self.dram_controller.begin(request, cancelled=session.cancelled)
             ctx.pool_retry_at = 0.0
+            if policy is not None:
+                if len(request.prompt_ids) > min(8192, self.s.prefill_budget):
+                    self._recompute_fallback(ctx, "whole_prompt_budget")
+                else:
+                    self._pool_rpc(ctx, "fragment_lookup", fragment_version=1,
+                        tokens=list(request.prompt_ids), domain_id=self.shared_spec.domain_id,
+                        exact_prefix_length=0, preferred_numa_id=self.numa_id)
+                    ctx.phase = "pool_fragment_lookup"
         else:
             try:
                 # Radix matching/locking prices ONLY the missing private/output pages.
-                self._reserve_pages(ctx)
+                if ctx.cache_policy == "REQUEST_ONLY":
+                    self._reserve_pages(ctx, reuse_prefix=False)
+                else:
+                    self._reserve_pages(ctx)
             except BaseException:
                 self.contexts.pop(session)
                 self.by_uid.pop(ctx.uid)
@@ -88,14 +114,12 @@ class PoolHandoffServiceMixin:
             ctx.pool_token = descriptor.handoff_pin_token
             ctx.pool_install_started = time.monotonic()
             ctx.dram = self.dram_controller.begin(request, decode=True, cancelled=session.cancelled)
-            self._pool_rpc(
-                ctx,
-                "handoff_claim",
-                handoff_pin_token=ctx.pool_token,
-                transfer_id=request.transfer_id,
-                pages=[p.to_object() for p in descriptor.pages],
-                tail=descriptor.tail.to_object() if descriptor.tail else None,
-            )
+            if descriptor.version == 2:
+                self._pool_rpc(ctx, "handoff_claim_v2", descriptor=descriptor.to_object())
+            else:
+                self._pool_rpc(ctx, "handoff_claim", handoff_pin_token=ctx.pool_token,
+                    transfer_id=request.transfer_id, pages=[p.to_object() for p in descriptor.pages],
+                    tail=descriptor.tail.to_object() if descriptor.tail else None)
             session.emit({"status": "admitted", "transfer_id": request.transfer_id})
 
     def _pool_collect(self, ctx):
@@ -112,10 +136,12 @@ class PoolHandoffServiceMixin:
                 "shared handoff metadata ownership is unknown"
             ) from exc
         ctx.pool_future = None
-        if ctx.pool_rpc_op == "handoff_begin" and result["status"] == "allocated":
+        if ctx.pool_rpc_op in ("handoff_begin", "recompute_begin") and result["status"] == "allocated":
             ctx.pool_plan = result
             ctx.pool_token = result["handoff_pin_token"]
-        elif ctx.pool_rpc_op == "handoff_claim":
+            if ctx.pool_rpc_op == "recompute_begin":
+                ctx.fragment_grant = result["grant_id"]
+        elif ctx.pool_rpc_op in ("handoff_claim", "handoff_claim_v2"):
             ctx.pool_claimed = True
         elif ctx.pool_rpc_op == "handoff_read_done":
             ctx.pool_claimed = False
@@ -224,6 +250,10 @@ class PoolHandoffServiceMixin:
                 return
             if ctx.pool_task.error is not None:
                 raise ctx.pool_task.error
+        self._fragment_release_progress(ctx)
+        if ctx.phase.startswith("pool_fragment_") or ctx.phase in ("pool_recompute_row", "pool_recompute_ready", "pool_recompute_computing"):
+            self._recompute_progress_context(ctx)
+            return
         if ctx.phase == "pool_hash":
             if ctx.dram.terminal:
                 if now >= ctx.pool_retry_at:
@@ -262,77 +292,89 @@ class PoolHandoffServiceMixin:
             ctx.phase = "pool_committing"
         elif ctx.phase == "pool_committing" and self._pool_collect(ctx) is not False:
             ctx.pool_metrics["t_p_d2h_commit"] = time.monotonic() - ctx.pool_d2h_started
-            plan = ctx.pool_plan
-            descriptor = HandoffDescriptor(
-                ctx.request,
-                self.s.layout,
-                ctx.pool_first_token,
-                self.s.eos_token_id,
-                tuple(SharedPage.from_object(p) for p in plan["pages"]),
-                SharedPage.from_object(plan["tail"]) if plan["tail"] else None,
-                len(ctx.request.prompt_ids) % self.s.layout.page_size,
-                ctx.pool_token,
-                self.shared_manifest.host_id,
-                self.shared_manifest.name,
-                self.shared_spec.domain_id,
-                dict(ctx.pool_metrics),
-            )
-            ctx.phase = "pool_wait_adopt"
-            self._free_pages(ctx)
-            ctx.session.emit({"status": "pool_handoff", "descriptor": descriptor.to_object()})
+            if self.recompute_enabled and ctx.cache_policy == "EXACT" and len(ctx.request.prompt_ids) <= 8192:
+                self._pool_rpc(ctx, "fragment_register", fragment_version=1,
+                    source_id=ctx.request.transfer_id, tokens=list(ctx.request.prompt_ids),
+                    pages=ctx.pool_plan["pages"], domain_id=self.shared_spec.domain_id, cache_policy="EXACT")
+                ctx.phase = "pool_registering"
+            else:
+                self._pool_emit_descriptor(ctx)
+        elif ctx.phase == "pool_registering" and self._pool_collect(ctx) is not False:
+            self._pool_emit_descriptor(ctx)
         elif ctx.phase == "pool_claim" and self._pool_collect(ctx) is not False:
             self._pool_install(ctx)
         elif ctx.phase == "pool_loading":
-            self.dram_controller.stats["restored_tokens"] += ctx.transfer_tokens
-            ctx.pool_task = None
-            stream = self.dram_controller.restore_stream
-            ctx.phase = "pool_input_fence"
-            try:
-                with torch.cuda.stream(stream) if stream is not None else nullcontext():
-                    self.s.token_pool[ctx.req.table_idx, : ctx.req.device_len] = (
-                        ctx.req.input_ids.to(self.s.device, non_blocking=stream is not None)
-                    )
-            finally:
-                if stream is not None:
-                    try:
-                        ctx.install_event = torch.cuda.Event()
-                        ctx.install_event.record(stream)
-                    except Exception as exc:
-                        raise TransferBackendUnavailable(
-                            "cannot fence shared-pool token installation"
-                        ) from exc
+            self._pool_finish_loading(ctx)
         elif ctx.phase == "pool_input_fence" and self._installation_ready(ctx):
             ctx.install_event = None
             ctx.pool_metrics["t_d_h2d_install"] = time.monotonic() - ctx.pool_install_started
-            # Barrier 2 precedes BOTH D's reference release and tail reclamation.
             self._pool_rpc(ctx, "handoff_read_done", handoff_pin_token=ctx.pool_token)
             ctx.phase = "pool_releasing"
         elif ctx.phase == "pool_releasing" and self._pool_collect(ctx) is not False:
-            if self.decode_radix_cache:
+            if self.decode_radix_cache and ctx.cache_policy == "EXACT":
                 try:
                     self.s.cache_manager.cache_req(ctx.req, finished=False, rebind=True)
                 except Exception as exc:
-                    raise TransferBackendUnavailable(
-                        "cannot publish shared-pool D Radix pages safely"
-                    ) from exc
+                    raise TransferBackendUnavailable("cannot publish shared-pool D Radix pages safely") from exc
             self.stats["received_kv_tokens"] += ctx.transfer_tokens
             self.stats["decode_cache_hit_tokens"] += ctx.decode_prefix_len
             self.stats["decode_cache_hit_requests"] += bool(ctx.decode_prefix_len)
             self.s.decode_manager.filter_reqs([ctx.req])
             ctx.phase, ctx.pool_decode_started = "decode", time.monotonic()
-            ctx.session.emit(
-                {
-                    "status": "installed",
-                    "transfer_id": ctx.request.transfer_id,
-                    "timings": dict(ctx.pool_metrics),
-                }
-            )
+            ctx.session.emit({"status": "installed", "transfer_id": ctx.request.transfer_id,
+                              "timings": dict(ctx.pool_metrics)})
+
+    def _pool_emit_descriptor(self, ctx):
+        plan = ctx.pool_plan
+        descriptor = HandoffDescriptor(
+            ctx.request,
+            self.s.layout,
+            ctx.pool_first_token,
+            self.s.eos_token_id,
+            tuple(SharedPage.from_object(p) for p in plan["pages"]),
+            SharedPage.from_object(plan["tail"]) if plan["tail"] else None,
+            len(ctx.request.prompt_ids) % self.s.layout.page_size,
+            ctx.pool_token,
+            self.shared_manifest.host_id,
+            self.shared_manifest.name,
+            self.shared_spec.domain_id,
+            dict(ctx.pool_metrics),
+        )
+        if ctx.cache_policy == "REQUEST_ONLY":
+            descriptor = HandoffDescriptorV2(**{
+                **descriptor.__dict__, "version": 2, "cache_policy": "REQUEST_ONLY",
+                "page_kinds": tuple(plan["page_kinds"]), "recompute_policy_version": 1,
+                "diagnostics": ctx.recompute_diagnostics})
+        ctx.phase = "pool_wait_adopt"
+        self._free_pages(ctx)
+        ctx.session.emit({"status": "pool_handoff", "descriptor": descriptor.to_object()})
+
+    def _pool_finish_loading(self, ctx):
+        self.dram_controller.stats["restored_tokens"] += ctx.transfer_tokens
+        ctx.pool_task = None
+        stream = self.dram_controller.restore_stream
+        ctx.phase = "pool_input_fence"
+        try:
+            with torch.cuda.stream(stream) if stream is not None else nullcontext():
+                self.s.token_pool[ctx.req.table_idx, : ctx.req.device_len] = (
+                    ctx.req.input_ids.to(self.s.device, non_blocking=stream is not None)
+                )
+        finally:
+            if stream is not None:
+                try:
+                    ctx.install_event = torch.cuda.Event()
+                    ctx.install_event.record(stream)
+                except Exception as exc:
+                    raise TransferBackendUnavailable(
+                        "cannot fence shared-pool token installation"
+                    ) from exc
 
     def _pool_progress(self, *, compute_pending=False):
         for ctx in list(self.contexts.values()):
             if not hasattr(ctx, "pool_future") or ctx.session.cancelled.is_set():
                 continue
-            if compute_pending and ctx.phase in ("pool_hash", "pool_allocating", "pool_row"):
+            self._fragment_release_progress(ctx)
+            if compute_pending and ctx.phase in ("pool_hash", "pool_allocating", "pool_row", "pool_recompute_row", "pool_recompute_ready"):
                 continue  # New P rows/requests remain owned by the outer service step.
             try:
                 self._pool_progress_context(ctx)
@@ -353,6 +395,8 @@ class PoolHandoffServiceMixin:
                 return False
             ctx.pool_task = None
         if ctx.install_event is not None and not self._installation_ready(ctx):
+            return False
+        if not self._fragment_can_free(ctx):
             return False
         if ctx.session.cancelled.is_set() and ctx.pool_token is not None:
             op = "handoff_read_done" if ctx.pool_claimed else "handoff_release"

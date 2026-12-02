@@ -1,6 +1,6 @@
-"""Offline P1 FlashInfer adapter for original-position sparse queries.
+"""Explicit FlashInfer adapter for original-position sparse queries.
 
-This module is never registered as a serving attention backend. CUDA and
+This module is never globally registered as a serving attention backend. CUDA and
 FlashInfer are only needed when the adapter is constructed. Every request
 plans a dense stage and a sparse stage once, then reuses the sparse metadata
 for all remaining layers. Physical 16-token pages keep fi.py's token-slot,

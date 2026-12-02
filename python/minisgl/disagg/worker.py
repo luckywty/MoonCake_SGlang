@@ -57,6 +57,26 @@ def validate_split_config(config) -> None:
         raise ValueError("Phase 2 requires real weights and unquantized KV")
     if config.max_extend_tokens < 1 or config.max_running_req < 1:
         raise ValueError("split worker requires positive prefill and request capacity")
+    enabled = getattr(config, "pd_enable_selective_recompute", False)
+    if type(enabled) is not bool:
+        raise ValueError("selective recompute enabled must be boolean")
+    if enabled:
+        if not Path(config.model_path).is_dir():
+            raise ValueError("selective recompute requires an existing local model; no download")
+        if (getattr(config, "pd_transfer_backend", "tcp") != "shared_pool_handoff"
+                or getattr(config, "pd_dram_cache_mode", "private") != "shared_shm"
+                or config.page_size != 16 or config.dtype != torch.bfloat16
+                or config.attention_backend not in ("auto", "fi")):
+            raise ValueError("selective recompute requires shared_pool_handoff/shared_shm, BF16, fi and page=16")
+        model = config.model_config
+        if (model.model_type != "qwen3" or model.is_moe
+                or model.architectures != ["Qwen3ForCausalLM"]
+                or model.rotary_config.rotary_dim != model.head_dim
+                or model.rotary_config.scaling not in (None, {})):
+            raise ValueError("selective recompute supports dense Qwen3 with full unscaled RoPE")
+        from minisgl.recompute.serving import recompute_workspace_bytes
+
+        recompute_workspace_bytes(config)
     cpu_node = getattr(config, "pd_cpu_numa_id", None)
     if cpu_node is not None and (type(cpu_node) is not int or cpu_node < 0):
         raise ValueError("Worker CPU NUMA node must be a nonnegative integer")
@@ -174,6 +194,15 @@ class PDWorkerScheduler(Scheduler):
                 config = replace(config, pd_transfer_reserve_bytes=plan.gpu_bytes)
             else:
                 config = replace(config, pd_transfer_reserve_bytes=reserved)
+        recompute_enabled = getattr(config, "pd_enable_selective_recompute", False)
+        recompute_budget = 0
+        if recompute_enabled and config.worker_role is WorkerRole.PREFILL:
+            from minisgl.recompute.serving import recompute_workspace_bytes
+
+            recompute_budget = recompute_workspace_bytes(config)
+            config = replace(config, pd_transfer_reserve_bytes=(
+                config.pd_transfer_reserve_bytes + recompute_budget
+            ))
         model_path = config.model_path
         if not Path(model_path).is_dir():
             from huggingface_hub import snapshot_download
@@ -222,7 +251,14 @@ class PDWorkerScheduler(Scheduler):
             "max_queued_tokens": getattr(config, "pd_max_queued_tokens", None),
             "batch_wait_ms": getattr(config, "pd_batch_wait_ms", 2.0),
             "output_queue_size": getattr(config, "pd_output_queue_size", 128),
+            "selective_recompute": recompute_enabled,
+            "recompute_workspace_bytes": recompute_budget,
         }
+        if recompute_enabled and self.role is WorkerRole.PREFILL:
+            from minisgl.recompute.serving import ServingRecomputeDriver
+
+            self.recompute_driver = ServingRecomputeDriver(self, config.model_config)
+            self.recompute_forward = self.recompute_driver.forward
 
     @contextmanager
     def execution(self):
@@ -261,7 +297,7 @@ class PDWorkerScheduler(Scheduler):
             return
         self.decode_manager.remove_req(req)
         self.prefill_manager.pending_list.clear()
-        if cache:
+        if cache and req.cache_policy == "EXACT":
             self.cache_manager.cache_req(req, finished=True)
         else:
             self.cache_manager.discard_private(req, self._allocated_len)

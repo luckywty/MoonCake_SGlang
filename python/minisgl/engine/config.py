@@ -32,6 +32,8 @@ class EngineConfig:
     # GPU memory kept outside the KV pool for direct P/D transfer allocations.
     pd_transfer_reserve_bytes: int = 0
     pd_dram_staging_pages: int = 0
+    pd_enable_selective_recompute: bool = False
+    pd_recompute_workspace_mib: int = 512
 
     @cached_property
     def hf_config(self):

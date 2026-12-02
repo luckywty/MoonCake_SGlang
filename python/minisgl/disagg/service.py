@@ -91,6 +91,7 @@ class RequestContext:
     pull_job: object = None
     drain_complete: bool = True
     shared_pin_future: object = None
+    cache_policy: str = "EXACT"
     enqueued_at: float = field(default_factory=time.monotonic)
 
     @property
@@ -171,6 +172,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
             self.dram_controller.handoff_mode = True
             if not self.is_prefill:
                 self.install_stream = self.dram_controller.restore_stream
+        self._init_pool_recompute(config)
         self._update_snapshot()
 
     def submit(self, session, message):
@@ -186,7 +188,10 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
         s = self.s
         capacity = s.engine.num_pages * s.layout.page_size
         prefill_phases = (
-            ("prefill", "pool_hash", "pool_allocating", "pool_row", "pool_restore")
+            ("prefill", "pool_hash", "pool_allocating", "pool_row", "pool_restore",
+             "pool_fragment_lookup", "pool_fragment_claiming", "pool_fragment_retry",
+             "pool_recompute_row", "pool_fragment_loading", "pool_recompute_ready",
+             "pool_recompute_computing")
             if self.pool_handoff
             else ("prefill",)
         )
@@ -200,7 +205,8 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
             else len(s.decode_manager.running_reqs)
         )
         pending_tokens = sum(
-            max(0, len(c.request.prompt_ids) - max(c.allocated, c.prefix_hit_tokens))
+            (len(c.request.prompt_ids) if getattr(c, "recompute_policy", None) is not None
+             else max(0, len(c.request.prompt_ids) - max(c.allocated, c.prefix_hit_tokens)))
             for c in self.contexts.values()
             if c.phase in prefill_phases
         )
@@ -235,6 +241,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
             "host_id": self.host_id,
             "shm_pool": getattr(getattr(self.backend, "manifest", None), "name", None),
             "shared_dram": self._shared_identity(),
+            "handoff_capabilities": self.recompute_capabilities.to_object(),
             "decode_prefix_reuse": True,
             "decode_radix_cache": self.decode_radix_cache,
             "max_sequence_tokens": s.engine.max_seq_len,
@@ -265,6 +272,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
             "decode_prefix_reuse": True,
             "prefix_index_version": PREFIX_INDEX_VERSION if self.prefix_publisher else None,
             "dram_cache_version": 1 if self.dram_pool is not None else None,
+            "handoff_capabilities": self.recompute_capabilities.to_object(),
             "shared_dram": self._shared_identity(),
             **(
                 {
@@ -282,6 +290,9 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
         return {
             **self.snapshot,
             "status": native.get("status", "ready"),
+            "device": dict(self.device_identity),
+            "vocab_size": self.s.vocab_size,
+            "recompute_workspace_bytes": self.recompute_workspace_bytes,
             "worker_id": getattr(self.s, "worker_id", ""),
             "transfer_backend": getattr(self.backend, "name", "tcp"),
             "layered_transfer": self.layered,
@@ -290,6 +301,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
             "prefix_index": self.prefix_publisher.health() if self.prefix_publisher else None,
             "tier_index": self.tier_publisher.health() if self.tier_publisher else None,
             "dram_cache": self._dram_health(),
+            "handoff_capabilities": self.recompute_capabilities.to_object(),
         }
 
     def prefix_sync(self, message):
@@ -303,6 +315,8 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
 
     def _reserve_pages(self, ctx, *, reuse_prefix=True):
         s, request = self.s, ctx.request
+        cache_policy = getattr(ctx, "cache_policy", "EXACT")
+        reuse_prefix = reuse_prefix and cache_policy == "EXACT"
         row = None
         slots = handle = None
         locked = False
@@ -349,6 +363,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
                 ctx.uid,
                 SamplingParams(max_tokens=request.max_tokens, ignore_eos=request.ignore_eos),
                 handle,
+                cache_policy=cache_policy,
             )
             ctx.allocated = len(request.prompt_ids)
         except BaseException:
@@ -628,7 +643,9 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
             return False
         try:
             self.s.decode_manager.remove_req(ctx.req)
-            if ctx.success and (self.is_prefill or self.decode_radix_cache):
+            exact = (getattr(ctx, "cache_policy", "EXACT") == "EXACT"
+                     and getattr(ctx.req, "cache_policy", "EXACT") == "EXACT")
+            if ctx.success and exact and (self.is_prefill or self.decode_radix_cache):
                 self.s.cache_manager.cache_req(ctx.req, finished=True)
             else:
                 self.s.cache_manager.discard_private(ctx.req, ctx.allocated)
@@ -973,7 +990,8 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
                     if self.layered and ctx.ticket is not None:
                         self.backend.release_layers(ctx.ticket, consumer_complete=True)
                     ctx.ticket = ctx.staging = ctx.install_event = None
-                    if self.decode_radix_cache:
+                    if (self.decode_radix_cache and ctx.cache_policy == "EXACT"
+                            and ctx.req.cache_policy == "EXACT"):
                         try:
                             self.s.cache_manager.cache_req(ctx.req, finished=False, rebind=True)
                         except Exception as exc:

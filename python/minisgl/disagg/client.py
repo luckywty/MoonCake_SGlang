@@ -306,15 +306,21 @@ class PDClient:
         request_id=None,
         prepared_prefix=None,
         timings=None,
+        recompute_policy=None,
     ):
         # Validate before acquiring a shared budget. Each admitted stream owns
         # its own sockets; only accounting updates hold the condition lock.
         request_id = str(uuid4()) if request_id is None else request_id
         StartRequest(request_id, 0, tuple(prompt_ids), max_tokens, ignore_eos)
+        from .recompute_protocol import recompute_policy as normalize_policy
+
+        policy = normalize_policy(recompute_policy)
         with self.admission.reserve(len(prompt_ids) + max_tokens, self.timeout, cancel):
             metadata = {} if prepared_prefix is None else {"prepared_prefix": prepared_prefix}
             if timings is not None:
                 metadata["timings"] = timings
+            if policy is not None:
+                metadata["recompute_policy"] = policy
             yield from self._stream(
                 prompt_ids,
                 max_tokens,
@@ -334,6 +340,7 @@ class PDClient:
         request_id=None,
         prepared_prefix=None,
         timings=None,
+        recompute_policy=None,
     ):
         # 构造一个请求
         request = StartRequest(
@@ -394,6 +401,8 @@ class PDClient:
 
                 if not compatible_history(capabilities, decode_caps):
                     raise ValueError("P/D shared history host/pool differs")
+                if recompute_policy is not None and mode != "shared_pool_handoff":
+                    raise ValueError("selective recompute requires shared_pool_handoff")
                 if mode == "shared_pool_handoff":
                     from .pool_handoff_client import stream_shared_pool
 
@@ -432,6 +441,9 @@ class PDClient:
                         cancel=cancel,
                         timings=timings,
                         directory=self._handoff_directory(capabilities["shared_dram"]),
+                        recompute_policy=recompute_policy,
+                        prefill_capabilities=capabilities.get("handoff_capabilities"),
+                        decode_capabilities=decode_caps.get("handoff_capabilities"),
                     )
                     completed = True
                     return
@@ -484,10 +496,13 @@ class PDClient:
         request_id=None,
         prepared_prefix=None,
         timings=None,
+        recompute_policy=None,
     ) -> list[int]:
         metadata = {} if prepared_prefix is None else {"prepared_prefix": prepared_prefix}
         if timings is not None:
             metadata["timings"] = timings
+        if recompute_policy is not None:
+            metadata["recompute_policy"] = recompute_policy
         return list(
             self.stream(
                 prompt_ids,
@@ -514,8 +529,21 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=16)
     parser.add_argument("--ignore-eos", action="store_true")
     parser.add_argument("--timeout", type=float, default=120.0)
+    parser.add_argument(
+        "--recompute-ratio", type=float,
+        help="Explicitly request negotiated selective recompute; disabled when omitted",
+    )
+    parser.add_argument("--recompute-check-layer", type=int, default=1)
+    parser.add_argument("--recompute-min-hit-tokens", type=int, default=256)
     args = parser.parse_args()
     try:
+        from .recompute_protocol import RecomputeRequestPolicy
+
+        policy = (
+            RecomputeRequestPolicy(args.recompute_ratio, args.recompute_check_layer,
+                                   args.recompute_min_hit_tokens)
+            if args.recompute_ratio is not None else None
+        )
         prefill, decode = remote_addresses(args)
         if prefill:
             if args.prefill or args.decode:
@@ -551,8 +579,9 @@ def main() -> None:
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     try:
+        metadata = {} if policy is None else {"recompute_policy": policy}
         tokens = client.generate(
-            json.loads(args.input_ids), args.max_tokens, ignore_eos=args.ignore_eos
+            json.loads(args.input_ids), args.max_tokens, ignore_eos=args.ignore_eos, **metadata
         )
         print(json.dumps({"token_ids": tokens, "completion_tokens": len(tokens)}))
     finally:

@@ -218,6 +218,8 @@ class SharedDramServiceMixin:
             return True
         if ctx.session.cancelled.is_set():
             self.dram_controller.cancel(ctx)
-        elif ctx.success and not self.dram_controller.offload(ctx):
+        elif (ctx.success and getattr(ctx, "cache_policy", "EXACT") == "EXACT"
+                and getattr(ctx.req, "cache_policy", "EXACT") == "EXACT"
+                and not self.dram_controller.offload(ctx)):
             return False
         return ctx.dram.pending_writes == 0

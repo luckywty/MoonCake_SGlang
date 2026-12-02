@@ -584,7 +584,7 @@ docs/pd/                # P/D 专项设计和阶段记录
 - [主通道 Host 中转](docs/pd/host_dram_transfer.md)：显式模式、固定 pinned/GPU staging、双 DMA 屏障、TE/缓存隔离和混连校验。
 - [单机 NUMA 共享中转](docs/pd/shm_dram.md)：`shm_dram`、静态主/溢出配额、逐组安装、同机亲和路由与真机预检。
 - [单机共享历史 KV 缓存](docs/pd/shared_dram_cache.md)：`shared_shm`、全局页目录、本地优先与溢出、直接跨 NUMA H2D、读写屏障和双进程预检。
-- [非前缀 KV 复用与选择性重计算实现方案](docs/pd/selective_kv_recompute_plan.md)：P 侧融合、准确缓存隔离、交接协议扩展及分阶段验收；[P1 单卡原型](docs/pd/selective_kv_recompute_p1.md)提供离线质量与 TTFT 微基准。
+- [非前缀 KV 复用与选择性重计算实现方案](docs/pd/selective_kv_recompute_plan.md)：[P1 单卡原型](docs/pd/selective_kv_recompute_p1.md)提供离线质量与 TTFT 微基准；[P2 索引与目录](docs/pd/selective_kv_recompute_p2.md)提供素材索引、原子准入、临时整页；[P3 服务接入](docs/pd/selective_kv_recompute_p3.md)提供默认关闭的 v2 协商、请求隔离和双 GPU smoke 入口。
 - [已运行服务联合验收](docs/pd/running_service_check.md)：HTTP、D 生成页的真实 DRAM 恢复、并发 1/4、逐 token 延迟与 NUMA 占用报告。
 - [P 页面哈希索引](docs/pd/prefix_index.md)：SHA-256 哈希域、真实 HBM 发布、后台增删同步、容量与 P/D 边界。
 - [CPU 回归记录](docs/pd/cpu_regression.md)：三个缓存功能提交的独立覆盖、基线失败修复、完整 CPU 集合命令与验证边界。

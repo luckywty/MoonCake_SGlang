@@ -6,7 +6,10 @@ import time
 from pathlib import Path
 from threading import Event
 
-from .pool_handoff_protocol import HandoffDescriptor
+from .pool_handoff_protocol import (
+    parse_handoff_descriptor,
+    require_recompute_capabilities,
+)
 from .prefix_hash import PrefixHashSpec
 from .shared_dram_directory import SharedDramClient
 from .shared_dram_pool import SharedDramManifest
@@ -44,9 +47,14 @@ def stream_shared_pool(
     timings=None,
     on_prefill_done=None,
     directory=None,
+    recompute_policy=None,
+    prefill_capabilities=None,
+    decode_capabilities=None,
 ):
     from .client import RemoteCapacityError, response
+    from .recompute_protocol import RECOMPUTE_PREFILL_OP, recompute_policy as normalize_policy
 
+    policy = normalize_policy(recompute_policy)
     cancelled = cancel if cancel is not None else Event()
     metrics = timings if timings is not None else {}
     manifest = SharedDramManifest.from_json(Path(identity["manifest"]).read_text())
@@ -63,8 +71,17 @@ def stream_shared_pool(
     attempts = busy = 0
     rpc_time = backoff_time = 0.0
     try:
-        p.send({"op": "prefill_to_shared_pool", "request": request.to_object()})
-        descriptor = HandoffDescriptor.from_object(response(p, "pool_handoff")["descriptor"])
+        if policy is not None:
+            # Reject an incompatible P/D pair before requesting any Prefill work.
+            require_recompute_capabilities(prefill_capabilities, decode_capabilities)
+            require_recompute_capabilities(directory.call("handoff_capabilities"))
+            p.send({"op": RECOMPUTE_PREFILL_OP, "request": request.to_object(),
+                    "policy": policy.to_object()})
+        else:
+            p.send({"op": "prefill_to_shared_pool", "request": request.to_object()})
+        descriptor = parse_handoff_descriptor(response(p, "pool_handoff")["descriptor"])
+        if policy is None and descriptor.version != 1:
+            raise ValueError("unsolicited v2 handoff without recompute negotiation")
         if (
             descriptor.request != request
             or descriptor.host_id != manifest.host_id

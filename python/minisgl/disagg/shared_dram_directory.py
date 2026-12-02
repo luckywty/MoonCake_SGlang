@@ -25,6 +25,7 @@ from uuid import uuid4
 
 from .control import Channel
 from .shared_dram_pool import FREE, QUARANTINED, READY, STAGED, SharedPage
+from .shared_fragment_directory import FragmentDirectoryMixin
 from .shared_handoff_directory import HandoffDirectoryMixin
 
 
@@ -52,8 +53,11 @@ class Entry:
         return 2.0 ** max(-1074, self.score - self.clock() / 60)
 
 
-class SharedDramDirectory(HandoffDirectoryMixin):
-    def __init__(self, pool, *, policy="lru", clock=time.monotonic, handoff_pin_fraction=0.5):
+class SharedDramDirectory(FragmentDirectoryMixin, HandoffDirectoryMixin):
+    def __init__(
+        self, pool, *, policy="lru", clock=time.monotonic, handoff_pin_fraction=0.5,
+        fragment_config=None,
+    ):
         if policy not in ("lru", "lfu"):
             raise ValueError("invalid shared history eviction policy")
         self.pool, self.policy, self.clock = pool, policy, clock
@@ -65,6 +69,7 @@ class SharedDramDirectory(HandoffDirectoryMixin):
         self.heaps = {None: [], **{n: [] for n in pool.manifest.node_slots}}
         self._eviction_serial = 0
         self._init_handoffs(handoff_pin_fraction)
+        self._init_fragments(fragment_config)
         self.free = {n: deque(range(count)) for n, count in pool.manifest.node_slots.items()}
         if any(
             pool.header(n, s) != (0, FREE)
@@ -155,6 +160,8 @@ class SharedDramDirectory(HandoffDirectoryMixin):
         p = entry.page
         if entry.refcount:
             raise ValueError("cannot recycle a pinned shared history page")
+        if self.fragment_config.enabled:
+            self.fragment_catalog.invalidate_page(p)
         if not entry.temporary:
             self._publish(p.page_hash)
             self.entries.pop(p.page_hash, None)
@@ -250,6 +257,8 @@ class SharedDramDirectory(HandoffDirectoryMixin):
     def commit_write(self, numa_id, slot_id, generation, page_hash, *, writer_id=None):
         with self.lock:
             entry = self._entry(numa_id, slot_id, generation, page_hash)
+            if entry.temporary:
+                raise ValueError("temporary output pages require handoff commit")
             if writer_id is not None and entry.writer != writer_id:
                 raise ValueError("shared history write grant belongs to another owner")
             if entry.state == READY:
@@ -264,6 +273,8 @@ class SharedDramDirectory(HandoffDirectoryMixin):
     def abort_write(self, numa_id, slot_id, generation, page_hash, *, writer_id=None, drained=True):
         with self.lock:
             entry = self._entry(numa_id, slot_id, generation, page_hash)
+            if entry.temporary:
+                raise ValueError("temporary output pages require handoff release")
             if writer_id is not None and entry.writer != writer_id:
                 raise ValueError("shared history write grant belongs to another owner")
             if entry.state == READY:
@@ -329,6 +340,7 @@ class SharedDramDirectory(HandoffDirectoryMixin):
         """A live disconnected process may still DMA. Retain its reader refs."""
         with self.lock:
             self._disconnect_handoffs(owner_id, drained=process_dead or drained)
+            self._disconnect_fragments(owner_id, drained=process_dead or drained)
             if process_dead or drained:
                 pages = [p.to_object() for owner, p in self.leases.values() if owner == owner_id]
                 self.unpin(pages, owner_id)
@@ -350,11 +362,13 @@ class SharedDramDirectory(HandoffDirectoryMixin):
                 "ready_pages": self.counts[READY],
                 "staged_pages": self.counts[STAGED],
                 "quarantined_pages": self.counts[QUARANTINED],
-                "readers": len(self.leases) + self.handoff_refs,
+                "readers": len(self.leases) + self.handoff_refs + self.fragment_source_refs,
                 "active_handoffs": len(self.handoffs),
                 "handoff_reserved_pages": self.handoff_reserved,
                 "handoff_pin_limit": self.handoff_limit,
                 "temporary_pages": self.temporary_pages,
+                "handoff_capabilities": self.handoff_capabilities(),
+                **self._fragment_health(),
                 **self.stats,
             }
 
@@ -504,6 +518,10 @@ class SharedDramServer:
             result = True
         elif op == "health":
             result = d.health()
+        elif op in ("fragment_register", "fragment_lookup", "recompute_begin", "fragment_reads_done"):
+            from .fragment_protocol import fragment_rpc
+
+            result = fragment_rpc(d, owner, msg)
         elif op in self.directory.HANDOFF_OPS:
             result = d.handoff_rpc(owner, msg)
         else:
@@ -650,6 +668,45 @@ class SharedDramClient:
             "commit" if success else "abort",
             pages=[p.to_object() for p in pages],
             **({} if success else {"drained": drained}),
+        )
+
+    def register_fragments(self, source_id, tokens, pages, domain_id=None, *, cache_policy="EXACT"):
+        """Register committed exact material; this neither copies nor pins KV."""
+        from .fragment_index import FragmentRecord
+
+        result = self.call(
+            "fragment_register", fragment_version=1, source_id=source_id,
+            tokens=list(tokens), pages=[p.to_object() for p in pages],
+            domain_id=self.domain_id if domain_id is None else domain_id, cache_policy=cache_policy,
+        )
+        return tuple(FragmentRecord.from_object(record) for record in result)
+
+    def lookup_fragments(self, tokens, domain_id=None, *, exact_prefix_length=0, preferred_numa_id=0):
+        """Return page-aligned hints; begin_recompute_handoff revalidates them."""
+        from .fragment_index import FragmentMatch
+
+        result = self.call(
+            "fragment_lookup", fragment_version=1, tokens=list(tokens),
+            domain_id=self.domain_id if domain_id is None else domain_id,
+            exact_prefix_length=exact_prefix_length, preferred_numa_id=preferred_numa_id,
+        )
+        return tuple(FragmentMatch.from_object(match) for match in result)
+
+    def begin_recompute_handoff(
+        self, transfer_id, tokens, matches, exact_prefix_pages=(), preferred_numa_id=0,
+    ):
+        """Atomically claim sources and output credits; not a v1 descriptor."""
+        return self.call(
+            "recompute_begin", fragment_version=1, transfer_id=transfer_id, tokens=list(tokens),
+            matches=[match.to_object() for match in matches],
+            exact_prefix_pages=[p.to_object() for p in exact_prefix_pages],
+            preferred_numa_id=preferred_numa_id,
+        )
+
+    def finish_fragment_reads(self, grant_id, *, drained=True):
+        """Release source-only references after the caller's H2D completion fence."""
+        return self.call(
+            "fragment_reads_done", fragment_version=1, grant_id=grant_id, drained=drained,
         )
 
     def close(self, *, drained=False):
