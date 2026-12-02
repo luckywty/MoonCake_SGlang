@@ -1,6 +1,6 @@
 # Mini-SGLang 非前缀 KV 复用与选择性重计算实现方案
 
-状态：修订后的分阶段实现方案；本轮范围为 P0，尚未接入在线执行路径。更新日期：2026-12-01（Asia/Shanghai）。
+状态：P0 已交付，用户确认 4090 探针后授权 P1 离线原型；尚未接入在线执行路径。更新日期：2026-12-02（Asia/Shanghai）。
 代码基线：`main / 7a227729e60f1e49edf19d61ef247be5aa3c16fa`。
 
 本方案在当前单机共享 KV 池架构中接入 CacheBlend 类能力：从准确计算产生的历史 KV 中寻找
@@ -81,8 +81,9 @@ LMCache 的本地参考版本为 `dev / 952ac99251237e158f4ca1573df64a15cfac8989
 
 ## 4 模块与接口分工
 
-P0 本轮仅新增前三个 Python 模块、参考测试及独立探针。下表其余模块和既有运行时修改均在
-后续阶段实施；P2/P3 受第 13 节的远端实机净收益门禁和用户确认约束。
+P0 已交付前三个 Python 模块、参考测试及独立探针。P1 新增离线 executor/attention/runtime 和
+单卡微基准，不修改现有运行时；下表其余在线模块仍属后续设计。P2/P3 受第 13 节的远端实机
+净收益门禁和用户确认约束，P1 当前支持范围以单独说明为准。
 
 | 拟新增位置 | 职责与边界 |
 |---|---|
@@ -93,6 +94,7 @@ P0 本轮仅新增前三个 Python 模块、参考测试及独立探针。下表
 | `docs/pd/flashinfer_recompute_probe.md` | 探针命令、数值与耗时判定及报告解释 |
 | `python/minisgl/recompute/executor.py` | 调用现有 Qwen3 权重和算子，控制早期层、检查层、后续层；不拥有模型副本 |
 | `python/minisgl/recompute/attention.py` | 非连续 Query 的 FlashInfer 适配、遮罩与规划缓存 |
+| `python/minisgl/recompute/runtime.py` | P1 离线单模型、私有 KV 池、本地权重和有屏障的素材恢复 |
 | `python/minisgl/disagg/fragment_index.py` | 有界内容索引、逐 token 确认、候选排序和失效；查询结果仅为 Hint |
 | `python/minisgl/disagg/fragment_protocol.py` | 片段元数据和目录 RPC 的版本化契约 |
 | `python/minisgl/disagg/fragment_copy.py` | 素材范围读取、原位置到目标位置映射和 re-RoPE；复用有界 staging 思路 |
@@ -113,7 +115,7 @@ P0 本轮仅新增前三个 Python 模块、参考测试及独立探针。下表
 | `disagg/service.py`、`dram_service.py`、`routed_client.py` | 调度与取消、全部发布入口隔离、路由兼容能力检查 |
 | `disagg/cluster_config.py`、`launcher.py`、`worker.py` 及参数解析入口 | 配置透传、启动检查、Worker 能力与实际资源计划 |
 | `tools/pd/bench_ab/` | 新诊断字段的兼容采集，保持既有 E0/E1/E2 的定义和失败门禁 |
-| 拟新增 `tools/pd/bench_recompute/` | 非前缀质量与性能实验入口，复用 raw-token/SSE 公共能力，单独记录近似质量结论 |
+| `tools/pd/bench_recompute/` | P1 已提供 raw-token 单卡质量/TTFT 入口；P5 系统级实验与 SSE 集成仍待实现 |
 
 核心内部对象采用不可变计划与请求级执行状态，避免跨请求共享可变 token 索引。
 
@@ -542,7 +544,7 @@ P2 内容索引、目录、临时整页
 
 | 阶段 | 可审查交付 | 进入下一阶段的条件 |
 |---|---|---|
-| P0 本轮范围 | 默认关闭的 config/types、确定性 CPU reference、核心测试、独立 fa2 packed mask GPU 探针及说明，完整 CPU 回归 | 本轮完成后停止汇报；用户在远端 4090 实测探针并确认后才能进入 P1 |
+| P0 已交付 | 默认关闭的 config/types、确定性 CPU reference、核心测试、独立 fa2 packed mask GPU 探针及说明，完整 CPU 回归 | 用户已提供并确认远端 4090 探针，授权进入 P1 |
 | P1 单卡硬门禁 | 不接目录/协议的 Qwen3-8B 单请求 GPU 原型，以及 4090 单卡质量和 TTFT 净收益微基准 | 实际 fa2 支持、全选数值对照、原素材不变、阶段视图恢复通过；计入全部额外成本后净收益为正且质量达标；远端结果经用户确认 |
 | P2 索引与目录 | 准确素材登记、有界页对齐内容索引、原子 claim、联合计费、源水位诊断、临时整页与故障回收 | 只能在 P1 硬门禁确认后启动；CPU 真 SHM/目录及多进程测试通过，普通路径不退化 |
 | P3 协议与端到端交接 | v2 描述符、capabilities 协商、最终 KV D2H、adopt、D 私有安装、全部缓存隔离点 | 只能在 P1 硬门禁确认后且 P2 契约就绪后启动；双 GPU 生命周期 smoke 和准确路径污染回归通过 |
@@ -586,8 +588,10 @@ P2 内容索引、目录、临时整页
 首次受限沙箱运行出现失败与停滞后中止；独立最小复现确认沙箱内创建本机 socket 报
 `PermissionError: [Errno 1] Operation not permitted`，上述结果来自获准在沙箱外按相同命令的完整重跑。
 新增参考测试 44 项、探针入口/失败报告测试 3 项均包含在上述结果中。
-本地只验证探针 help、语法及无 CUDA 时的 ERROR 报告；尚无远端 4090 探针或 P1 模型实测。
-P0 完成后在此停止，等待用户确认远端探针结果。
+上述 P0 交付时仅有本地 CPU 验证，随后用户补充并确认远端 RTX 4090 两组探针 PASS：
+CC 8.9、Torch 2.9.1+cu128、CUDA runtime 12.8、FlashInfer 0.7.6。含准备的短序列单层流程
+没有净收益，不能当作模型净收益通过。早先 5090 报告单独保留参考身份。
+用户已授权进入 P1；实现边界、微基准命令与门禁见 [P1 说明](selective_kv_recompute_p1.md)。
 
 ### 13.2 P0 轻量 FlashInfer GPU 探针
 
@@ -619,8 +623,9 @@ kernel 不构成净收益。单卡微基准将 TTFT 定义为同主机请求输�
 不根据观察到的性能倒推；“存在净收益”不能由单个有利样本或仅 GPU Event 时间证明。
 远端结果质量达标、完整测量路径净收益为正且经用户确认，才允许建设内容索引、目录和新协议。
 
-每项行为修改先建立参考/回归，再实现并保留失败到通过的证据。P0 不接入现有线上执行路径，
-本轮既不启动 P1，也不以 CPU/mock 结果替代上述任一远端门禁。
+每项行为修改先建立参考/回归，再实现并保留失败到通过的证据。P0/P1 均不接入现有线上执行路径。
+P1 只提供显式启用的离线执行器和基准；用户选择先提供可配置策略，未指定策略时不自动判定达标。
+真实模型质量和净收益仍待远端实测，不以 CPU/mock 结果替代任一远端门禁；P2/P3 尚未授权。
 
 ## 14 实验设计与发布条件
 
