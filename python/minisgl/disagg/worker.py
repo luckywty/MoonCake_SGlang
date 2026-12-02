@@ -253,12 +253,15 @@ class PDWorkerScheduler(Scheduler):
             "output_queue_size": getattr(config, "pd_output_queue_size", 128),
             "selective_recompute": recompute_enabled,
             "recompute_workspace_bytes": recompute_budget,
+            "recompute_max_batch_size": getattr(config, "pd_recompute_max_batch_size", 4),
+            "recompute_batch_tokens": getattr(config, "pd_recompute_batch_tokens", 0),
         }
         if recompute_enabled and self.role is WorkerRole.PREFILL:
             from minisgl.recompute.serving import ServingRecomputeDriver
 
             self.recompute_driver = ServingRecomputeDriver(self, config.model_config)
             self.recompute_forward = self.recompute_driver.forward
+            self.recompute_forward_batch = self.recompute_driver.forward_batch
 
     @contextmanager
     def execution(self):

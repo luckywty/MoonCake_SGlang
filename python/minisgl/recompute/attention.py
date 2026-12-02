@@ -26,8 +26,8 @@ class PackedMetadata:
     planner_inputs: tuple[torch.Tensor, ...]
 
     def get_last_indices(self, bs: int) -> torch.Tensor:
-        if bs != 1:
-            raise ValueError("P1 supports one request per forward")
+        if bs != self.last_indices.numel():
+            raise ValueError("attention metadata request count disagrees with the batch")
         return self.last_indices
 
 
@@ -143,6 +143,75 @@ class RecomputeAttentionBackend:
             context_length,
             packed,
             (qo_indptr, kv_indptr, last_page_len, seq_lens, indices),
+        )
+        batch.attn_metadata = metadata
+        return metadata
+
+    def prepare_batch(self, batch, *, context_lengths, full_indices, query_lengths, sparse: bool):
+        """Plan ragged queries and independent causal masks for complete requests.
+
+        FlashInfer's public ``custom_mask`` path performs segmented packing,
+        including each request's trailing byte padding. Keeping this operation
+        inside FlashInfer avoids an unverified manual multi-segment packed-mask
+        offset convention. P1/P3's single-request packed path stays unchanged.
+        See FlashInfer v0.7.6 ``prefill.py`` and ``segment_packbits`` contracts.
+        """
+        lengths, queries = tuple(context_lengths), tuple(query_lengths)
+        bs = len(batch.reqs)
+        if (not lengths or len(lengths) != bs or len(queries) != bs
+                or any(type(n) is not int or n < 1 for n in lengths)
+                or any(type(q) is not int or not 1 <= q <= n
+                       for q, n in zip(queries, lengths, strict=True))):
+            raise ValueError("invalid batched query/context lengths")
+        if (full_indices.ndim != 1 or len(full_indices) != sum(lengths)
+                or batch.positions.ndim != 1 or len(batch.positions) != sum(queries)
+                or full_indices.device != self.device or batch.positions.device != self.device):
+            raise ValueError("invalid batched planner geometry or device")
+        if not sparse and queries != lengths:
+            raise ValueError("the dense stage must cover each complete Prompt")
+        allowed = None
+        if sparse:
+            started = self._start_profile()
+            masks, start = [], 0
+            for n, q in zip(lengths, queries, strict=True):
+                masks.append((torch.arange(n, device=self.device)[None, :]
+                              <= batch.positions[start:start + q, None]).flatten())
+                start += q
+            allowed = torch.cat(masks)
+            self.mask_build_calls += 1
+            self._end_profile("mask_build", started)
+        host = {"dtype": torch.int32, "device": "cpu", "pin_memory": True}
+        qo_offsets, kv_offsets = [0], [0]
+        for n, q in zip(lengths, queries, strict=True):
+            qo_offsets.append(qo_offsets[-1] + q)
+            kv_offsets.append(kv_offsets[-1] + n)
+        qo_indptr = torch.tensor(qo_offsets, **host)
+        kv_indptr = torch.tensor(kv_offsets, **host)
+        last_page_len = torch.ones(bs, **host)
+        seq_lens = torch.tensor(lengths, **host)
+        indices = full_indices.to(dtype=torch.int32).contiguous()
+        wrapper = self.wrappers[sparse]
+        self.last_plan.synchronize()
+        self._planner_inputs = (
+            qo_indptr, kv_indptr, last_page_len, seq_lens, indices,
+            *((allowed,) if allowed is not None else ()),
+        )
+        started = self._start_profile()
+        wrapper.plan(
+            qo_indptr=qo_indptr, paged_kv_indptr=kv_indptr, paged_kv_indices=indices,
+            paged_kv_last_page_len=last_page_len,
+            num_qo_heads=self.config.num_qo_heads, num_kv_heads=self.config.num_kv_heads,
+            head_dim_qk=self.config.head_dim, page_size=1,
+            custom_mask=allowed, packed_custom_mask=None, causal=not sparse,
+            pos_encoding_mode="NONE", seq_lens=seq_lens,
+            q_data_type=self.pool.dtype, kv_data_type=self.pool.dtype, non_blocking=True,
+        )
+        self.last_plan.record()
+        self.plan_count += 1
+        self._end_profile("sparse_plan" if sparse else "dense_plan", started)
+        metadata = PackedMetadata(
+            wrapper, torch.tensor(qo_offsets[1:], dtype=torch.int64, device=self.device) - 1,
+            sum(queries), sum(lengths), None, self._planner_inputs,
         )
         batch.attn_metadata = metadata
         return metadata

@@ -1,8 +1,9 @@
 """Isolated TP=1, eager, whole-prompt Qwen3 execution.
 
-The P1 benchmark and opt-in P3 serving driver explicitly borrow one model,
+The P1 benchmark and opt-in serving drivers explicitly borrow one model,
 context and private KV slots. Their caller restores source material before
-``forward``. The executor never mutates a serving Batch or Req in place.
+``forward`` or ``forward_batch``. The executor never mutates a serving Batch
+or Req in place.
 """
 
 from __future__ import annotations
@@ -24,7 +25,9 @@ class ExecutionResult:
     logits: torch.Tensor
     selected_positions: torch.Tensor
     cache_policy: RequestCachePolicy
-    layer_kv: tuple[LayerKV, ...] | None
+    # Single-request methods retain tuple[LayerKV, ...]; forward_batch groups
+    # optional validation snapshots by request before the per-layer tuple.
+    layer_kv: tuple[LayerKV, ...] | tuple[tuple[LayerKV, ...], ...] | None
     diagnostics: dict[str, Any]
 
 
@@ -108,7 +111,8 @@ class SelectiveRecomputeExecutor:
 
     The explicit backend factory is a CPU test seam. The normal constructor
     requires the actual CUDA/Qwen3/TP=1 environment. Exact prefixes and chunked
-    prefill are deliberately rejected by this first single-request prototype.
+    prefill are deliberately rejected. Joint batches keep independent plans,
+    private slots and original-position causal attention for each request.
     """
 
     def __init__(self, model, ctx, model_config, *, backend_factory=None):
@@ -344,3 +348,131 @@ class SelectiveRecomputeExecutor:
              "stage_plan_calls": getattr(self.backend, "plan_count", 0) - dense_plans,
              "score_finite_check_host_sync": True},
         )
+
+    def _validate_joint_batch(self, batch, plans):
+        plans = tuple(plans)
+        if (batch.phase != "prefill" or not batch.reqs or len(plans) != len(batch.reqs)
+                or len(getattr(batch, "padded_reqs", batch.reqs)) != len(batch.reqs)
+                or len({req.table_idx for req in batch.reqs}) != len(batch.reqs)):
+            raise ValueError("joint recompute needs one complete plan per distinct request row")
+        lengths = tuple(req.device_len for req in batch.reqs)
+        if any(req.cached_len != 0 or n < 1 for req, n in zip(batch.reqs, lengths, strict=True)):
+            raise ValueError("joint recompute supports only whole Prompts with h=0")
+        total = sum(lengths)
+        for tensor in (batch.input_ids, batch.positions, batch.out_loc):
+            if (tensor.ndim != 1 or len(tensor) != total
+                    or tensor.device != self.ctx.kv_cache.device
+                    or tensor.dtype not in (torch.int32, torch.int64)):
+                raise ValueError("invalid joint recompute batch tensors")
+        if len(torch.unique(batch.out_loc)) != total:
+            raise ValueError("joint recompute requests must own disjoint private GPU slots")
+        offset = 0
+        for plan, n in zip(plans, lengths, strict=True):
+            self._validate_plan(plan, n)
+            if not plan.enabled or not 1 <= plan.check_layer < self.config.num_layers:
+                raise ValueError("joint recompute requires enabled supported plans")
+            if plan.check_layer != plans[0].check_layer:
+                raise ValueError("joint recompute requests must share the check layer")
+            if not torch.equal(batch.positions[offset:offset + n],
+                               torch.arange(n, device=batch.positions.device)):
+                raise ValueError("joint recompute positions must restart for each request")
+            offset += n
+        return plans, lengths
+
+    @torch.inference_mode()
+    def forward_batch(self, batch, plans, *, capture_kv: bool = False) -> ExecutionResult:
+        """Execute a genuine ragged whole-Prompt batch with independent selections.
+
+        QKV/projection/MLP invocations span the combined token rows once per
+        layer. Only scoring and selection metadata are segmented per request;
+        the attention backend enforces separate KV ranges and original-position
+        causal masks. Returned selected_positions indexes the dense batch rows.
+        No Req or caller Batch is advanced or mutated by this executor.
+        """
+        self._ensure_recovered()
+        plans, lengths = self._validate_joint_batch(batch, plans)
+        if not callable(getattr(self.backend, "prepare_batch", None)):
+            raise ValueError("attention backend does not support joint recompute")
+        self._cache_policy = RequestCachePolicy.REQUEST_ONLY
+        check_layer = plans[0].check_layer
+        pool, full_slots = self.ctx.kv_cache, batch.out_loc
+        device, total = full_slots.device, sum(lengths)
+        optional_parts, offset = [], 0
+        for plan, n in zip(plans, lengths, strict=True):
+            optional_parts.append(torch.tensor(plan.optional_positions, dtype=torch.int64,
+                                                device=device) + offset)
+            offset += n
+        optional = torch.cat(optional_parts)
+        dense = make_stage_batch(batch, batch.positions, full_slots)
+        initial_plans = getattr(self.backend, "plan_count", 0)
+        try:
+            self.backend.prepare_batch(dense, context_lengths=lengths, full_indices=full_slots,
+                                       query_lengths=lengths, sparse=False)
+            with bind_stage_context(self.ctx, dense, self.backend):
+                x = self.model.model.embed_tokens.forward(dense.input_ids)
+                residual = None
+                for layer_id in range(check_layer):
+                    x, residual = self.model.model.layers.op_list[layer_id].forward(x, residual)
+                layer = self.model.model.layers.op_list[check_layer]
+                x, residual = layer.input_layernorm.forward(x, residual)
+                attention, op = layer.self_attn, layer.self_attn.attn
+                qkv = attention.qkv_proj.forward(x)
+                q, k, v = qkv.split([op.qo_attn_dim, op.kv_attn_dim, op.kv_attn_dim], -1)
+                if op.q_norm is not None:
+                    op.q_norm.forward_inplace(q.view(-1, op.num_qo_heads, op.head_dim))
+                if op.k_norm is not None:
+                    op.k_norm.forward_inplace(k.view(-1, op.num_kv_heads, op.head_dim))
+                q, k = op.rotary.forward(dense.positions, q, k)
+                fresh_k = k.view(total, op.num_kv_heads, op.head_dim)
+                stored = pool.k_cache(check_layer)
+                stored = stored.view(-1, stored.shape[-2], stored.shape[-1])
+                source_slots = full_slots.index_select(0, optional).long()
+                old_k = stored.index_select(0, source_slots)
+                scores = (fresh_k.index_select(0, optional).float() - old_k.float()).square().sum((1, 2))
+                selected_parts, dense_offset, score_offset = [], 0, 0
+                for plan, n in zip(plans, lengths, strict=True):
+                    count = len(plan.optional_positions)
+                    chosen = select_positions_from_scores(plan, scores[score_offset:score_offset + count])
+                    selected_parts.append(chosen + dense_offset)
+                    score_offset += count
+                    dense_offset += n
+                selected = torch.cat(selected_parts)
+                query_lengths = tuple(len(part) for part in selected_parts)
+                # Both early and check layers publish full fresh private K/V.
+                pool.store_kv(k, v, full_slots, check_layer)
+                q = q.view(total, op.num_qo_heads, op.head_dim).index_select(0, selected)
+                residual = residual.index_select(0, selected)
+                del qkv, k, v, fresh_k, stored, source_slots, old_k, scores, x
+            sparse = make_stage_batch(
+                batch, batch.positions.index_select(0, selected), full_slots.index_select(0, selected),
+                input_ids=batch.input_ids.index_select(0, selected),
+            )
+            self.backend.prepare_batch(sparse, context_lengths=lengths, full_indices=full_slots,
+                                       query_lengths=query_lengths, sparse=True)
+            with bind_stage_context(self.ctx, sparse, self.backend):
+                o = self.backend.run(q, check_layer, sparse)
+                x = attention.o_proj.forward(o.reshape(len(selected), op.qo_attn_dim))
+                x, residual = layer.post_attention_layernorm.forward(x, residual)
+                x = layer.mlp.forward(x)
+                for layer_id in range(check_layer + 1, self.config.num_layers):
+                    x, residual = self.model.model.layers.op_list[layer_id].forward(x, residual)
+                x = self.model.model.norm.forward(x, residual)[0]
+                logits = self.model.lm_head.forward(x)
+            snapshots = None
+            if capture_kv:
+                snapshots = tuple(self._snapshot(Batch([req], "prefill"), True) for req in batch.reqs)
+        except BaseException as error:
+            self._retain_failed_state(locals())
+            self._drain_on_error(error)
+            raise
+        per_request = tuple({
+            "selected_count": count,
+            "query_rows_by_layer": (n,) * check_layer + (count,) * (self.config.num_layers - check_layer),
+            "kv_write_rows_by_layer": (n,) * (check_layer + 1)
+                + (count,) * (self.config.num_layers - check_layer - 1),
+        } for n, count in zip(lengths, query_lengths, strict=True))
+        return ExecutionResult(logits, selected, RequestCachePolicy.REQUEST_ONLY, snapshots, {
+            "batch_size": len(plans), "selected_count": len(selected), "per_request": per_request,
+            "stage_plan_calls": getattr(self.backend, "plan_count", 0) - initial_plans,
+            "score_finite_check_host_sync": True,
+        })

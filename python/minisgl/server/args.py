@@ -111,6 +111,8 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     parser.add_argument("--pd-shared-dram-manifest")
     parser.add_argument("--pd-enable-selective-recompute", action="store_true")
     parser.add_argument("--pd-recompute-workspace-mib", type=int, default=512)
+    parser.add_argument("--pd-recompute-max-batch-size", type=int, default=4)
+    parser.add_argument("--pd-recompute-batch-tokens", type=int, default=0)
     parser.add_argument(
         "--pd-shared-dram-numa-bytes", help="JSON node-to-byte budgets within total cache bytes"
     )

@@ -1,8 +1,8 @@
-"""Opt-in, single whole-prompt fusion on the existing shared-pool service.
+"""Opt-in whole-prompt fusion batches on the existing shared-pool service.
 
 GPU pages are reserved exactly once and remain request-private. PoolCopyTask
 owns the source DMA barrier; the independent source grant is released before
-forward completion. This serial path deliberately does not implement P4 batching.
+forward completion. Exact and fused batches share one serial Engine owner.
 """
 
 from __future__ import annotations
@@ -42,6 +42,14 @@ class RecomputeServiceMixin:
             self.device_identity.update(name=properties.name,
                 uuid=str(properties.uuid) if getattr(properties, "uuid", None) is not None else None)
         self.recompute_workspace_bytes = config.get("recompute_workspace_bytes", 0)
+        maximum = config.get("recompute_max_batch_size", 4)
+        budget = config.get("recompute_batch_tokens", 0)
+        if type(maximum) is not int or maximum < 1 or type(budget) is not int or budget < 0:
+            raise ValueError("recompute batch request/token limits must be bounded positive integers")
+        self.recompute_max_batch_size = maximum
+        self.recompute_batch_tokens = min(self.s.prefill_budget, budget or self.s.prefill_budget)
+        self._recompute_batch_sequence = 0
+        self._prefill_turn = "accurate"
         self.recompute_capabilities = HandoffCapabilities.for_recompute(self.recompute_enabled)
         if self.recompute_enabled:
             if not self.pool_handoff or self.s.layout.page_size != 16:
@@ -158,7 +166,8 @@ class RecomputeServiceMixin:
             ctx.recompute_plan = build_plan(len(ctx.request.prompt_ids),
                 [(m.target_start, m.target_start + m.length) for m in ctx.fragment_matches],
                 config, self.s.layout.layers)
-            if not ctx.recompute_plan.enabled or len(ctx.request.prompt_ids) > self.s.prefill_budget:
+            if (not ctx.recompute_plan.enabled
+                    or len(ctx.request.prompt_ids) > self.recompute_batch_tokens):
                 self._recompute_fallback(ctx, ctx.recompute_plan.fallback_reason or "whole_prompt_budget")
                 return
             self._pool_rpc(ctx, "recompute_begin", fragment_version=1,
@@ -195,32 +204,124 @@ class RecomputeServiceMixin:
                 self.dram_pool.client, ctx.fragment_grant, _CompletedRead(),
                 resources=(ctx.pool_plan["source_pages"],), executor=self.io)
             ctx.fragment_release.poll()  # Submit before re-RoPE and forward.
+            ctx.recompute_ready_at = time.monotonic()
             ctx.phase = "pool_recompute_ready"
-        elif phase == "pool_recompute_ready":
+
+    def _select_recompute_batch(self):
+        """Choose whole requests without mutating queues or allocating pages.
+
+        The oldest ready request anchors a common check layer. Other compatible
+        requests may fill the remaining token budget; unfitting requests keep
+        their original ready age for the next turn. A legacy singleton callback
+        is never looped to disguise serial execution as a multi-request batch.
+        """
+        ready = sorted(
+            (ctx for ctx in self.contexts.values()
+             if ctx.phase == "pool_recompute_ready" and not ctx.session.cancelled.is_set()),
+            key=lambda ctx: (ctx.recompute_ready_at, ctx.enqueued_at, ctx.uid),
+        )
+        if not ready:
+            return ()
+        maximum = self.recompute_max_batch_size
+        if not callable(getattr(self.s, "recompute_forward_batch", None)):
+            maximum = 1
+        budget = min(self.recompute_batch_tokens, self.s.prefill_budget)
+        check_layer = ready[0].recompute_plan.check_layer
+        selected, tokens = [], 0
+        for ctx in ready:
+            if ctx.recompute_plan.check_layer != check_layer:
+                continue
+            count = len(ctx.request.prompt_ids)
+            if count + tokens > budget:
+                continue
+            selected.append(ctx)
+            tokens += count
+            if len(selected) == maximum:
+                break
+        if not selected:
+            return ()
+        full = len(selected) == maximum or tokens == budget
+        if not full and time.monotonic() - selected[0].recompute_ready_at < self.batch_wait:
+            return ()
+        return tuple(selected)
+
+    def _recompute_prefill(self):
+        """Launch exactly one real fused batch, then dispatch each sampled row."""
+        contexts = self._select_recompute_batch()
+        if not contexts:
+            return False
+        self._recompute_batch_sequence += 1
+        sequence = self._recompute_batch_sequence
+        requests = [ctx.req for ctx in contexts]
+        lengths = [len(ctx.request.prompt_ids) for ctx in contexts]
+        total = sum(lengths)
+        for ctx in contexts:
             ctx.phase = "pool_recompute_computing"
-            forward_started = time.monotonic()
-            try:
+        self.stats["max_recompute_batch"] = max(self.stats.get("max_recompute_batch", 0), len(contexts))
+        self.stats["recompute_batch_count"] = self.stats.get("recompute_batch_count", 0) + 1
+        self.stats["recompute_requests"] = self.stats.get("recompute_requests", 0) + len(contexts)
+        self.stats["recompute_batch_tokens"] = self.stats.get("recompute_batch_tokens", 0) + total
+        forward_started = time.monotonic()
+        try:
+            for ctx in contexts:
                 self._relocate_fragments(ctx)
-                n, req = len(ctx.request.prompt_ids), ctx.req
-                batch = Batch([req], "prefill")
-                batch.padded_reqs = [req]
-                batch.input_ids = req.input_ids.to(self.s.device)
-                batch.positions = torch.arange(n, dtype=torch.int32, device=self.s.device)
-                batch.out_loc = self.s.engine.page_table[req.table_idx, :n]
-                output = self.s.recompute_forward(batch, ctx.recompute_plan)
-                self._wait_compute(output.copy_done_event)
-                self.s.decode_manager.remove_req(req)
-                ctx.recompute_diagnostics = {"version": 1, "metrics": {
-                    "matched_tokens": len(ctx.recompute_plan.reused_positions),
-                    "selected_tokens": selected_count(ctx.recompute_plan),
-                    "relocated_matches": sum(m.source_start != m.target_start for m in ctx.fragment_matches),
-                    "ratio": ctx.recompute_policy.ratio}, "timings": {
-                    "source_restore_ms": ctx.fragment_load_ms,
-                    "relocate_forward_sample_ms": (time.monotonic() - forward_started) * 1000}}
-                self._prefill_result(ctx, req, output.next_tokens_cpu[:1])
-            except BaseException:
-                self._fence_failed_compute()
+            batch = Batch(requests, "prefill")
+            batch.padded_reqs = list(requests)
+            batch.input_ids = torch.cat([req.input_ids for req in requests]).to(self.s.device)
+            batch.positions = torch.cat([
+                torch.arange(n, dtype=torch.int32, device=self.s.device) for n in lengths
+            ])
+            batch.out_loc = torch.cat([
+                self.s.engine.page_table[req.table_idx, :n]
+                for req, n in zip(requests, lengths, strict=True)
+            ])
+            plans = tuple(ctx.recompute_plan for ctx in contexts)
+            callback = getattr(self.s, "recompute_forward_batch", None)
+            output = (callback(batch, plans) if callable(callback)
+                      else self.s.recompute_forward(batch, plans[0]))
+            self._wait_compute(output.copy_done_event)
+        except TransferBackendUnavailable:
+            raise
+        except Exception as exc:
+            self._fence_failed_compute()
+            for ctx in contexts:
+                ctx.success = False
+                self._fail(ctx.session, exc)
+            return True
+        elapsed = (time.monotonic() - forward_started) * 1000
+        for i, (ctx, req) in enumerate(zip(contexts, requests, strict=True)):
+            self.s.decode_manager.remove_req(req)
+            if ctx.session.cancelled.is_set():
+                self._cancel(ctx)
+                continue
+            ctx.recompute_diagnostics = {"version": 1, "metrics": {
+                "matched_tokens": len(ctx.recompute_plan.reused_positions),
+                "selected_tokens": selected_count(ctx.recompute_plan),
+                "relocated_matches": sum(m.source_start != m.target_start for m in ctx.fragment_matches),
+                "ratio": ctx.recompute_policy.ratio, "batch_sequence": sequence,
+                "batch_size": len(contexts), "batch_tokens": total}, "timings": {
+                "source_restore_ms": ctx.fragment_load_ms,
+                "relocate_forward_sample_ms": elapsed}}
+            try:
+                self._prefill_result(ctx, req, output.next_tokens_cpu[i:i + 1])
+            except TransferBackendUnavailable:
                 raise
+            except Exception as exc:
+                self._fence_failed_compute()
+                ctx.success = False
+                self._fail(ctx.session, exc)
+        return True
+
+    def _schedule_prefill(self):
+        """Alternate successful accurate/fusion batches when both can run."""
+        first = getattr(self, "_prefill_turn", "accurate")
+        kinds = (first, "recompute" if first == "accurate" else "accurate")
+        for kind in kinds:
+            callback = self._prefill if kind == "accurate" else self._recompute_prefill
+            if callback():
+                self._prefill_turn = "recompute" if kind == "accurate" else "accurate"
+                return True
+        return False
 
     def _fragment_can_free(self, ctx):
         if getattr(ctx, "fragment_grant", None) is None:

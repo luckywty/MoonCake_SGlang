@@ -26,6 +26,7 @@ from minisgl.scheduler.utils import PendingReq
 
 from .control import CancelledError, Channel, StartRequest
 from .dram_service import DramServiceMixin
+from .decode_observation import DecodeObservation
 from .layered_protocol import LayeredReceiveTicket
 from .layered_sender import BatchTransferEntry, BatchTransferPlan
 from .pool_handoff_protocol import MODE
@@ -164,6 +165,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
             "received_kv_tokens": 0,
         }
         self.prefill_ms_per_token = None
+        self.decode_observation = DecodeObservation()
         self.snapshot = {}
         self._init_dram(config)
         if self.pool_handoff and not getattr(self, "shared_history", False):
@@ -293,6 +295,11 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
             "device": dict(self.device_identity),
             "vocab_size": self.s.vocab_size,
             "recompute_workspace_bytes": self.recompute_workspace_bytes,
+            "decode_observation": self.decode_observation.snapshot(),
+            "recompute_batch_limits": {
+                "max_batch_size": getattr(self, "recompute_max_batch_size", 1),
+                "batch_tokens": getattr(self, "recompute_batch_tokens", self.s.prefill_budget),
+            },
             "worker_id": getattr(self.s, "worker_id", ""),
             "transfer_backend": getattr(self.backend, "name", "tcp"),
             "layered_transfer": self.layered,
@@ -756,16 +763,16 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
         s = self.s
         pending = s.prefill_manager.pending_list
         if not pending:
-            return
+            return False
         if (
             all(p.chunked_req is None for p in pending)
             and time.monotonic() - min(self.by_uid[p.uid].enqueued_at for p in pending)
             < self.batch_wait
         ):
-            return
+            return False
         batch = s.prefill_manager.schedule_next_batch(s.prefill_budget)
         if batch is None:
-            return
+            return False
         self.stats["max_prefill_batch"] = max(self.stats["max_prefill_batch"], batch.size)
         compute_started = time.monotonic()
         new_tokens = sum(req.extend_len for req in batch.reqs)
@@ -811,7 +818,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
                     ctx.success = False
                     self._fail(ctx.session, exc)
 
-            return
+            return True
         for i, req in enumerate(batch.reqs):
             s.decode_manager.remove_req(req)
             if isinstance(req, ChunkedReq):
@@ -826,6 +833,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
                 self._fence_failed_compute()
                 ctx.success = False
                 self._fail(ctx.session, exc)
+        return True
 
     def _prefill_result(self, ctx, req, token):
         s, request = self.s, ctx.request
@@ -1018,9 +1026,13 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
         if batch is None:
             return
         self.stats["max_decode_batch"] = max(self.stats["max_decode_batch"], batch.size)
+        decode_started = time.monotonic()
         try:
             output = self.s._forward(self._prepare(batch))
             self._wait_compute(output.copy_done_event)
+            self.decode_observation.record(decode_started, time.monotonic(),
+                [self.by_uid[req.uid].request.transfer_id for req in batch.reqs],
+                [req.cache_policy for req in batch.reqs])
             for i, req in enumerate(batch.reqs):
                 ctx = self.by_uid[req.uid]
                 req.append_host(output.next_tokens_cpu[i : i + 1])
@@ -1084,7 +1096,10 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
         self._drain_commands()
         self._progress()
         if self.is_prefill:
-            self._prefill()
+            if self.recompute_enabled:
+                self._schedule_prefill()
+            else:
+                self._prefill()
         else:
             self._decode()
         self._update_snapshot()
@@ -1132,6 +1147,10 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
                         message = channel.receive()
                     if message == {"op": "health"}:
                         channel.send(self.health())
+                        return
+                    if message == {"op": "decode_observation_reset"}:
+                        self.decode_observation.reset()
+                        channel.send({"status": "decode_observation_reset"})
                         return
                     if message.get("op") in (
                         "prefix_sync",

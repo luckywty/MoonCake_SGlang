@@ -371,9 +371,14 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
 
     def _pool_progress(self, *, compute_pending=False):
         for ctx in list(self.contexts.values()):
-            if not hasattr(ctx, "pool_future") or ctx.session.cancelled.is_set():
+            if not hasattr(ctx, "pool_future"):
                 continue
+            # An established release has its own source-H2D completion fence.
+            # Keep retrying that RPC even after cancellation while a shared
+            # forward event still protects this request's private GPU pages.
             self._fragment_release_progress(ctx)
+            if ctx.session.cancelled.is_set():
+                continue
             if compute_pending and ctx.phase in ("pool_hash", "pool_allocating", "pool_row", "pool_recompute_row", "pool_recompute_ready"):
                 continue  # New P rows/requests remain owned by the outer service step.
             try:

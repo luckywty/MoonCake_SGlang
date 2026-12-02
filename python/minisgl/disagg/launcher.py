@@ -82,6 +82,8 @@ def parser():
     p.add_argument("--pd-handoff-pin-fraction", type=float, default=0.5)
     p.add_argument("--pd-enable-selective-recompute", action="store_true")
     p.add_argument("--pd-recompute-workspace-mib", type=int, default=512)
+    p.add_argument("--pd-recompute-max-batch-size", type=int, default=4)
+    p.add_argument("--pd-recompute-batch-tokens", type=int, default=0)
     p.add_argument("--pd-dram-cache-mode", choices=("private", "shared_shm"), default="private")
     p.add_argument(
         "--pd-shared-dram-numa-bytes", help="JSON per-node budgets within host-wide cache bytes"
@@ -224,7 +226,9 @@ def worker_command(spec, args, worker_args):
         command.append("--disaggregation-decode-enable-radix-cache")
     if getattr(args, "pd_enable_selective_recompute", False):
         command += ["--pd-enable-selective-recompute", "--pd-recompute-workspace-mib",
-                    str(args.pd_recompute_workspace_mib)]
+                    str(args.pd_recompute_workspace_mib),
+                    "--pd-recompute-max-batch-size", str(getattr(args, "pd_recompute_max_batch_size", 4)),
+                    "--pd-recompute-batch-tokens", str(getattr(args, "pd_recompute_batch_tokens", 0))]
     if spec.dram_port is not None:
         command += ["--pd-dram-port", str(spec.dram_port)]
         if spec.rdma_device:
@@ -487,6 +491,7 @@ def main(argv=None):
             args.pd_transfer_backend != "shared_pool_handoff"
             or args.pd_dram_cache_mode != "shared_shm"
             or args.pd_recompute_workspace_mib < 1
+            or args.pd_recompute_max_batch_size < 1 or args.pd_recompute_batch_tokens < 0
         ):
             raise ValueError("selective recompute requires shared_pool_handoff/shared_shm and workspace")
         if (
