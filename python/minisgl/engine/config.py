@@ -33,6 +33,7 @@ class EngineConfig:
     pd_transfer_reserve_bytes: int = 0
     pd_dram_staging_pages: int = 0
     pd_enable_selective_recompute: bool = False
+    pd_recompute_profile: bool = False
     pd_recompute_workspace_mib: int = 512
     pd_recompute_max_batch_size: int = 4
     pd_recompute_batch_tokens: int = 0  # 0 uses the existing Prefill token budget.

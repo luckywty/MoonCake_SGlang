@@ -81,6 +81,7 @@ def parser():
     add_handoff_client_args(p)
     p.add_argument("--pd-handoff-pin-fraction", type=float, default=0.5)
     p.add_argument("--pd-enable-selective-recompute", action="store_true")
+    p.add_argument("--pd-recompute-profile", action="store_true")
     p.add_argument("--pd-recompute-workspace-mib", type=int, default=512)
     p.add_argument("--pd-recompute-max-batch-size", type=int, default=4)
     p.add_argument("--pd-recompute-batch-tokens", type=int, default=0)
@@ -229,6 +230,8 @@ def worker_command(spec, args, worker_args):
                     str(args.pd_recompute_workspace_mib),
                     "--pd-recompute-max-batch-size", str(getattr(args, "pd_recompute_max_batch_size", 4)),
                     "--pd-recompute-batch-tokens", str(getattr(args, "pd_recompute_batch_tokens", 0))]
+        if getattr(args, "pd_recompute_profile", False):
+            command.append("--pd-recompute-profile")
     if spec.dram_port is not None:
         command += ["--pd-dram-port", str(spec.dram_port)]
         if spec.rdma_device:
@@ -487,6 +490,8 @@ def main(argv=None):
     args.dram_remote_enabled = "--pd-dram-remote-pull" in worker_args
     try:
         routing = policy_config(args)
+        if args.pd_recompute_profile and not args.pd_enable_selective_recompute:
+            raise ValueError("recompute profiling requires explicitly enabled selective recompute")
         if args.pd_enable_selective_recompute and (
             args.pd_transfer_backend != "shared_pool_handoff"
             or args.pd_dram_cache_mode != "shared_shm"

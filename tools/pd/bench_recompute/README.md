@@ -1,0 +1,10 @@
+# 选择性重算基准入口
+
+- P1 离线单卡：`make_workload.py`、`run_single_gpu.py`，说明见
+  [P1 文档](../../../docs/pd/selective_kv_recompute_p1.md)。
+- P5 系统 A/B：`make_system_workload.py`、`system_server.py`、`run_system.py`、`system_report.py`，
+  完整命令、缓存隔离、质量策略和诊断口径见 [P5 文档](../../../docs/pd/selective_kv_recompute_p5.md)。
+
+P5 输入要通过全源内容覆盖校验，不能直接把旧 P1 的 matches 当作在线命中指令。
+每个正式 run 只测一种策略/负载/重复编号，默认要求新池和不同目标；r=1 单独运行。
+无预声明策略时仅报告指标，状态为 UNASSESSED。CPU 测试与 GPU 系统实测分开记录。

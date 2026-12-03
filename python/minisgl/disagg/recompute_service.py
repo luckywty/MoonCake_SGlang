@@ -35,6 +35,10 @@ class RecomputeServiceMixin:
         self.recompute_enabled = config.get("selective_recompute", False)
         if type(self.recompute_enabled) is not bool:
             raise ValueError("selective_recompute must be boolean")
+        self.recompute_profile_enabled = config.get("recompute_profile", False)
+        if (type(self.recompute_profile_enabled) is not bool
+                or (self.recompute_profile_enabled and not self.recompute_enabled)):
+            raise ValueError("recompute profiling requires enabled selective recompute")
         self.device_identity = {"type": self.s.device.type, "index": self.s.device.index,
                                 "name": str(self.s.device), "uuid": None}
         if self.recompute_enabled and self.s.device.type == "cuda":
@@ -280,6 +284,9 @@ class RecomputeServiceMixin:
             output = (callback(batch, plans) if callable(callback)
                       else self.s.recompute_forward(batch, plans[0]))
             self._wait_compute(output.copy_done_event)
+            driver = getattr(self.s, "recompute_driver", None)
+            profile = (driver.collect_profile(output.copy_done_event)
+                       if driver is not None else {"timings": {}, "metrics": {}})
         except TransferBackendUnavailable:
             raise
         except Exception as exc:
@@ -299,9 +306,12 @@ class RecomputeServiceMixin:
                 "selected_tokens": selected_count(ctx.recompute_plan),
                 "relocated_matches": sum(m.source_start != m.target_start for m in ctx.fragment_matches),
                 "ratio": ctx.recompute_policy.ratio, "batch_sequence": sequence,
-                "batch_size": len(contexts), "batch_tokens": total}, "timings": {
+                "batch_size": len(contexts), "batch_tokens": total,
+                **profile["metrics"]}, "timings": {
                 "source_restore_ms": ctx.fragment_load_ms,
-                "relocate_forward_sample_ms": elapsed}}
+                "relocate_forward_sample_ms": elapsed,
+                "ready_wait_ms": max(0.0, (forward_started - ctx.recompute_ready_at) * 1000),
+                **profile["timings"]}}
             try:
                 self._prefill_result(ctx, req, output.next_tokens_cpu[i:i + 1])
             except TransferBackendUnavailable:

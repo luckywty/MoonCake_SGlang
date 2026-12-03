@@ -60,6 +60,9 @@ def validate_split_config(config) -> None:
     enabled = getattr(config, "pd_enable_selective_recompute", False)
     if type(enabled) is not bool:
         raise ValueError("selective recompute enabled must be boolean")
+    profile = getattr(config, "pd_recompute_profile", False)
+    if type(profile) is not bool or (profile and not enabled):
+        raise ValueError("recompute profiling requires enabled selective recompute")
     if enabled:
         if not Path(config.model_path).is_dir():
             raise ValueError("selective recompute requires an existing local model; no download")
@@ -255,11 +258,13 @@ class PDWorkerScheduler(Scheduler):
             "recompute_workspace_bytes": recompute_budget,
             "recompute_max_batch_size": getattr(config, "pd_recompute_max_batch_size", 4),
             "recompute_batch_tokens": getattr(config, "pd_recompute_batch_tokens", 0),
+            "recompute_profile": getattr(config, "pd_recompute_profile", False),
         }
         if recompute_enabled and self.role is WorkerRole.PREFILL:
             from minisgl.recompute.serving import ServingRecomputeDriver
 
-            self.recompute_driver = ServingRecomputeDriver(self, config.model_config)
+            self.recompute_driver = ServingRecomputeDriver(self, config.model_config,
+                profile=getattr(config, "pd_recompute_profile", False))
             self.recompute_forward = self.recompute_driver.forward
             self.recompute_forward_batch = self.recompute_driver.forward_batch
 

@@ -139,6 +139,8 @@ class SelectiveRecomputeExecutor:
         # remain request-only, including after an apparently accurate prefix.
         self._cache_policy = RequestCachePolicy.REQUEST_ONLY
         self._inflight: list[dict[str, Any]] = []
+        self.profile = False
+        self.last_profile = None
 
     def _retain_failed_state(self, state: dict[str, Any]) -> None:
         # Keep explicit ownership, independent of whether the caller retains
@@ -390,6 +392,7 @@ class SelectiveRecomputeExecutor:
         No Req or caller Batch is advanced or mutated by this executor.
         """
         self._ensure_recovered()
+        self.last_profile = None
         plans, lengths = self._validate_joint_batch(batch, plans)
         if not callable(getattr(self.backend, "prepare_batch", None)):
             raise ValueError("attention backend does not support joint recompute")
@@ -405,14 +408,27 @@ class SelectiveRecomputeExecutor:
         optional = torch.cat(optional_parts)
         dense = make_stage_batch(batch, batch.positions, full_slots)
         initial_plans = getattr(self.backend, "plan_count", 0)
+        profile = None
+        if self.profile:
+            from .profiling import StageProfiler
+
+            profile = self.last_profile = StageProfiler(enabled=True)
         try:
+            if profile:
+                profile.start("dense_plan")
             self.backend.prepare_batch(dense, context_lengths=lengths, full_indices=full_slots,
                                        query_lengths=lengths, sparse=False)
+            if profile:
+                profile.stop("dense_plan")
+                profile.start("early_layers")
             with bind_stage_context(self.ctx, dense, self.backend):
                 x = self.model.model.embed_tokens.forward(dense.input_ids)
                 residual = None
                 for layer_id in range(check_layer):
                     x, residual = self.model.model.layers.op_list[layer_id].forward(x, residual)
+                if profile:
+                    profile.stop("early_layers")
+                    profile.start("check_qkv")
                 layer = self.model.model.layers.op_list[check_layer]
                 x, residual = layer.input_layernorm.forward(x, residual)
                 attention, op = layer.self_attn, layer.self_attn.attn
@@ -423,6 +439,9 @@ class SelectiveRecomputeExecutor:
                 if op.k_norm is not None:
                     op.k_norm.forward_inplace(k.view(-1, op.num_kv_heads, op.head_dim))
                 q, k = op.rotary.forward(dense.positions, q, k)
+                if profile:
+                    profile.stop("check_qkv")
+                    profile.start("score_select_write")
                 fresh_k = k.view(total, op.num_kv_heads, op.head_dim)
                 stored = pool.k_cache(check_layer)
                 stored = stored.view(-1, stored.shape[-2], stored.shape[-1])
@@ -443,12 +462,19 @@ class SelectiveRecomputeExecutor:
                 q = q.view(total, op.num_qo_heads, op.head_dim).index_select(0, selected)
                 residual = residual.index_select(0, selected)
                 del qkv, k, v, fresh_k, stored, source_slots, old_k, scores, x
+                if profile:
+                    profile.stop("score_select_write")
             sparse = make_stage_batch(
                 batch, batch.positions.index_select(0, selected), full_slots.index_select(0, selected),
                 input_ids=batch.input_ids.index_select(0, selected),
             )
+            if profile:
+                profile.start("sparse_plan")
             self.backend.prepare_batch(sparse, context_lengths=lengths, full_indices=full_slots,
                                        query_lengths=query_lengths, sparse=True)
+            if profile:
+                profile.stop("sparse_plan")
+                profile.start("sparse_layers_head")
             with bind_stage_context(self.ctx, sparse, self.backend):
                 o = self.backend.run(q, check_layer, sparse)
                 x = attention.o_proj.forward(o.reshape(len(selected), op.qo_attn_dim))
@@ -458,6 +484,8 @@ class SelectiveRecomputeExecutor:
                     x, residual = self.model.model.layers.op_list[layer_id].forward(x, residual)
                 x = self.model.model.norm.forward(x, residual)[0]
                 logits = self.model.lm_head.forward(x)
+            if profile:
+                profile.stop("sparse_layers_head")
             snapshots = None
             if capture_kv:
                 snapshots = tuple(self._snapshot(Batch([req], "prefill"), True) for req in batch.reqs)

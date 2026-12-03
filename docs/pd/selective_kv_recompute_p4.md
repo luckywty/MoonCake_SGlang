@@ -4,6 +4,9 @@
 `GPU_SMOKE_PASS`，启动日志显示两个 Worker ready；完整 P3 JSON 尚未收到和归档，不将该单行
 结果扩大为所有实机故障、质量或性能条件已经验收。功能仍默认关闭。
 
+后续状态：用户已报告本阶段远端 `GPU_BATCH_SMOKE_PASS` 并明确授权 P5，完整 P4 JSON 尚待归档。
+本文保留 P4 交付时的记录；后续系统实验与诊断见 [P5 说明](selective_kv_recompute_p5.md)。
+
 ## 执行与调度契约
 
 同一融合 batch 中，每个请求都是 h=0 的完整 Prompt，KV 保留各自独立的私有页；输入行按请求

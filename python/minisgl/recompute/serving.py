@@ -26,6 +26,9 @@ def recompute_workspace_bytes(config) -> int:
     enabled = getattr(config, "pd_enable_selective_recompute", False)
     if type(enabled) is not bool:
         raise ValueError("selective recompute enabled must be boolean")
+    profile = getattr(config, "pd_recompute_profile", False)
+    if type(profile) is not bool or (profile and not enabled):
+        raise ValueError("recompute profiling requires enabled selective recompute")
     if not enabled:
         return 0
     mib = getattr(config, "pd_recompute_workspace_mib", 512)
@@ -65,7 +68,8 @@ class ServingRecomputeDriver:
     joint layer traversal, independently selects tokens, and samples once.
     """
 
-    def __init__(self, scheduler, model_config, *, executor_factory=None, event_factory=None):
+    def __init__(self, scheduler, model_config, *, executor_factory=None, event_factory=None,
+                 profile=False):
         engine = scheduler.engine
         if executor_factory is None:
             if (model_config.model_type != "qwen3" or model_config.is_moe
@@ -76,6 +80,11 @@ class ServingRecomputeDriver:
             executor_factory = SelectiveRecomputeExecutor
         self.scheduler = scheduler
         self.executor = executor_factory(engine.model, engine.ctx, model_config)
+        if type(profile) is not bool:
+            raise ValueError("recompute profiling must be boolean")
+        self.profile = profile
+        self.executor.profile = profile
+        self.last_profile = None
         self._event_factory = torch.cuda.Event if event_factory is None else event_factory
         self.last_diagnostics = {}
         self._inflight = []
@@ -84,6 +93,22 @@ class ServingRecomputeDriver:
         """Drain submitted kernels before dropping any failed-forward holds."""
         self.executor.synchronize()
         self._inflight.clear()
+
+    def collect_profile(self, completion_event):
+        """Read events/allocator peaks only after the existing batch tail fence.
+
+        Peaks are process lifetime high-water marks; no global reset is issued.
+        The caller attaches these shared batch observations to each member and
+        must deduplicate by worker instance/batch sequence for aggregation.
+        """
+        if not self.profile or self.last_profile is None:
+            return {"timings": {}, "metrics": {}}
+        timings = self.last_profile.collect(completion_event)
+        device = self.scheduler.engine.ctx.kv_cache.device
+        metrics = {"profile_enabled": 1,
+                   "gpu_lifetime_peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+                   "gpu_lifetime_peak_reserved_bytes": torch.cuda.max_memory_reserved(device)}
+        return {"timings": timings, "metrics": metrics}
 
     @torch.inference_mode()
     def forward_batch(self, batch, plans) -> ForwardOutput:
@@ -111,6 +136,7 @@ class ServingRecomputeDriver:
         try:
             args = engine.sampler.prepare(batch)
             result = self.executor.forward_batch(batch, plans)
+            self.last_profile = getattr(self.executor, "last_profile", None) if self.profile else None
             if result.logits.ndim != 2 or len(result.logits) != count:
                 raise ValueError("batch executor must return one logits row per request")
             tokens_gpu = engine.sampler.sample(result.logits, args).to(torch.int32)

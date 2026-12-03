@@ -295,6 +295,7 @@ class WorkerService(PoolHandoffServiceMixin, DramServiceMixin):
             "device": dict(self.device_identity),
             "vocab_size": self.s.vocab_size,
             "recompute_workspace_bytes": self.recompute_workspace_bytes,
+            "recompute_profile_enabled": getattr(self, "recompute_profile_enabled", False),
             "decode_observation": self.decode_observation.snapshot(),
             "recompute_batch_limits": {
                 "max_batch_size": getattr(self, "recompute_max_batch_size", 1),

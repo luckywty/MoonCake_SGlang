@@ -2,8 +2,9 @@
 
 状态：P0/P1/P2 已交付；用户审阅 RTX 4090 实测后明确授权的 P2 索引与目录基础设施保持默认关闭。
 P1 质量仍为 `UNASSESSED`；P3 默认关闭单请求实现已交付，用户已报告远端 `GPU_SMOKE_PASS`，
-完整 JSON 尚未归档。随后用户明确授权 P4，多请求组批和 D 实际执行观测已实现，待远端验证。
-更新日期：2026-12-03（Asia/Shanghai）。当前入口与边界见 [P4 说明](selective_kv_recompute_p4.md)，
+完整 JSON 尚未归档。P4 多请求组批已交付，用户随后报告远端 `GPU_BATCH_SMOKE_PASS` 并授权 P5。
+P5 已新增独立系统实验、报告与默认关闭诊断，真实任务质量和净收益仍待远端测量。
+更新日期：2026-12-03（Asia/Shanghai）。当前入口与边界见 [P5 说明](selective_kv_recompute_p5.md)，
 单请求交接契约见 [P3 说明](selective_kv_recompute_p3.md)。
 代码基线：`main / 7a227729e60f1e49edf19d61ef247be5aa3c16fa`。
 
@@ -122,7 +123,7 @@ P1 当前支持范围以单独说明为准，工程授权不等于 P1 质量已�
 | `disagg/service.py`、`dram_service.py`、`routed_client.py` | 调度与取消、全部发布入口隔离、路由兼容能力检查 |
 | `disagg/cluster_config.py`、`launcher.py`、`worker.py` 及参数解析入口 | 配置透传、启动检查、Worker 能力与实际资源计划 |
 | `tools/pd/bench_ab/` | 新诊断字段的兼容采集，保持既有 E0/E1/E2 的定义和失败门禁 |
-| `tools/pd/bench_recompute/` | P1 已提供 raw-token 单卡质量/TTFT 入口；P5 系统级实验与 SSE 集成仍待实现 |
+| `tools/pd/bench_recompute/` | P1 raw-token 单卡质量/TTFT；P5 新增独立系统 SSE、源覆盖校验、开闭环测量与报告，保留原 A/B 入口 |
 
 核心内部对象采用不可变计划与请求级执行状态，避免跨请求共享可变 token 索引。
 
@@ -681,7 +682,21 @@ P4 执行器将异长请求串为一次真实模型前向，每请求独立评�
 
 新增批次诊断与 D 实际 Decode 行数/墙钟观测，提供要求真实 batch_size>=2 的独立双 GPU 探针。
 参数、测试输出、观测口径与远端命令见 [P4 说明](selective_kv_recompute_p4.md)。
-P4 GPU 验证尚未运行，P5 未启动；不因 CPU 数值与资源回归通过而认证 GPU 性能或近似质量。
+P4 交付时 GPU 验证尚未运行；用户随后报告 `GPU_BATCH_SMOKE_PASS`，完整 JSON 待归档。
+用户已授权 P5，不因 P4 smoke 或 CPU 数值与资源回归通过而认证 GPU 性能或近似质量。
+
+### 13.7 P5 显式授权的系统实验与诊断
+
+新增固定 raw-token 全源覆盖校验、独立 SSE 前端、单策略/单负载/单重复运行器与离线报告。
+r=1 校验与正式测量分开，source-only 默认拒绝旧池与重复目标，先源预填充/重算 warmup，
+准确目标参考放在 r=1 阶段末尾；源和策略原文件在发请求前按原字节冻结并记录 SHA。
+Poisson 保留全部到达、失败、部分输出和排空，客户端取消先等 HTTP 排空再保存原始记录。
+默认不判定质量通过；阈值必须预声明，数据不足或事后策略只报告 UNASSESSED/失败。
+
+额外 profile 开关默认关闭，CPU 提交墙钟与 CUDA Event span 在原尾屏障后采集，
+按批次去重，正式性能拒绝诊断混入；D 累计观测与有界采样明细分开报告。
+具体文件、运行流程、统计口径与本轮 CPU 输出见 [P5 说明](selective_kv_recompute_p5.md)。
+P5 工程交付不等于远端系统验收，P6 不自动开始。
 
 ## 14 实验设计与发布条件
 

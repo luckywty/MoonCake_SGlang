@@ -110,6 +110,8 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
     )
     parser.add_argument("--pd-shared-dram-manifest")
     parser.add_argument("--pd-enable-selective-recompute", action="store_true")
+    parser.add_argument("--pd-recompute-profile", action="store_true",
+                        help="Diagnostic batch stage profiling; separate from performance runs")
     parser.add_argument("--pd-recompute-workspace-mib", type=int, default=512)
     parser.add_argument("--pd-recompute-max-batch-size", type=int, default=4)
     parser.add_argument("--pd-recompute-batch-tokens", type=int, default=0)
@@ -346,6 +348,8 @@ def parse_args(args: List[str], run_shell: bool = False) -> Tuple[ServerArgs, bo
 
     # Parse arguments
     kwargs = parser.parse_args(args).__dict__.copy()
+    if kwargs.get("pd_recompute_profile") and not kwargs.get("pd_enable_selective_recompute"):
+        parser.error("--pd-recompute-profile requires --pd-enable-selective-recompute")
     if (
         kwargs["pd_mooncake_transport_mode"] != "gpu_direct"
         and kwargs["pd_transfer_backend"] != "mooncake"
