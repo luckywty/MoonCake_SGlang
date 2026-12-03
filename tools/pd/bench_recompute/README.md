@@ -8,3 +8,8 @@
 P5 输入要通过全源内容覆盖校验，不能直接把旧 P1 的 matches 当作在线命中指令。
 每个正式 run 只测一种策略/负载/重复编号，默认要求新池和不同目标；r=1 单独运行。
 无预声明策略时仅报告指标，状态为 UNASSESSED。CPU 测试与 GPU 系统实测分开记录。
+
+- 长度 × 素材覆盖率：`make_length_coverage_workload.py`、`run_length_coverage.py`、
+  `report_length_coverage.py`。默认只生成运行计划，显式 `--execute` 才启动服务；
+  冻结输入、held-out warmup、B准确机制对照、原始门禁与完整归档见
+  [工具说明](../../../docs/pd/length_coverage_tools.md)。

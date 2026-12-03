@@ -145,6 +145,7 @@ class SharedPoolBackend:
 
         request = StartRequest(rid, 0, ids, count, True)
         timings = metadata["pd_timings"]
+        metadata.setdefault("copy_payloads", {})
         with socket.create_connection(endpoint_address(self.args.prefill),
                                       timeout=self.args.timeout) as sock:
             channel = Channel(sock, self.args.timeout, cancelled)
@@ -161,8 +162,10 @@ class SharedPoolBackend:
                             raise ValueError("observed handoff belongs to another request")
                         metadata.update(handoff_version=descriptor.version,
                             cache_policy=getattr(descriptor, "cache_policy", "EXACT"),
-                            diagnostics=getattr(descriptor, "diagnostics", None),
+                            diagnostics=getattr(descriptor, "diagnostics", None)
+                                or value.get("recompute_diagnostics"),
                             logical_kv_bytes=len(ids) * descriptor.layout.bytes_per_token)
+                        metadata["copy_payloads"].update(value.get("copy_payloads", {}))
                     return value
 
             def admit(descriptor, remaining):
@@ -185,7 +188,8 @@ class SharedPoolBackend:
                 queue_slots=self.queue_slots, cancel=cancelled, timings=timings,
                 directory=self.directory, recompute_policy=policy,
                 prefill_capabilities=self.p_caps.get("handoff_capabilities"),
-                decode_capabilities=self.d_caps.get("handoff_capabilities"))
+                decode_capabilities=self.d_caps.get("handoff_capabilities"),
+                copy_payloads=metadata["copy_payloads"])
             try:
                 yield from iterator
             finally:
@@ -196,7 +200,9 @@ class SharedPoolBackend:
         self.active[rid] = cancelled
         metadata.update(version=1, requested_policy=policy.to_object() if policy else None,
             p_worker_instance_id=self.p_health.get("instance_id"),
-            d_worker_instance_id=self.d_health.get("instance_id"), pd_timings={})
+            d_worker_instance_id=self.d_health.get("instance_id"),
+            p_memory_numa_id=self.p_health.get("numa_id"), d_memory_numa_id=self.d_health.get("numa_id"),
+            pd_timings={}, copy_payloads={})
         iterator = self._blocking_stream(ids, count, rid, policy, metadata, cancelled)
         sentinel = object()
 

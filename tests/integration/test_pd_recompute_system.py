@@ -133,11 +133,32 @@ def test_real_shm_tcp_http_sse_measure_preserves_actual_v2_and_cpu_identity(cpu_
             metrics = result["metadata"]["diagnostics"]["metrics"]
             assert metrics["matched_tokens"] == 256 and metrics["batch_size"] == 1
             assert metrics["relocated_matches"] == 1 and calls == [(1, (1.0,))]
+            payloads = result["metadata"]["copy_payloads"]
+            for name, tokens in (("fragment_restore", 256), ("prefill_offload", len(TARGET)),
+                                 ("decode_install", len(TARGET))):
+                counts = payloads[name]
+                assert counts["payload_bytes"] == tokens * p.s.layout.bytes_per_token
+                assert counts["local_payload_bytes"] + counts["remote_payload_bytes"] == counts["payload_bytes"]
             assert {"t_p_prefill", "t_p_d2h_commit", "t_proxy_d_queue",
                     "t_d_h2d_install", "t_d_step2"} <= set(result["timings"])
             assert all(value >= 0 for value in result["timings"].values())
             assert_idle(p, d, backend, directory)
             assert_source_read_only(pool, snapshots)
+
+
+def test_real_cpu_v1_fallback_reason_survives_optional_envelope(cpu_radix_compare):  # noqa: F811
+    with recompute_cluster() as (p, d, directory, pool, _):
+        complete(p, d, SOURCE)
+        case = SystemCase("cpu-nohit", SOURCE, (23,) * len(TARGET), (), cohort="nohit")
+        with http_frontend(p, d) as (backend, url):
+            result = asyncio.run(run_system.measure(url, case, client_args(url),
+                origin=time.perf_counter(), job_id="fallback", phase="measure", policy=policy()))
+            assert result["ok"], result
+            assert result["metadata"]["handoff_version"] == 1
+            diagnostics = result["metadata"]["diagnostics"]
+            assert diagnostics["fallback_reason"]
+            assert diagnostics["metrics"]["matched_tokens"] == 0
+            assert_idle(p, d, backend, directory)
 
 
 def test_real_http_forward_error_keeps_failure_and_reclaims_all_request_resources(cpu_radix_compare):  # noqa: F811

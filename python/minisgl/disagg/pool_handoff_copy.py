@@ -16,6 +16,19 @@ from .shared_dram_pool import QUARANTINED, READY, STAGED
 from .transfer import TransferBackendUnavailable
 
 
+def copy_payload_accounting(items, bytes_per_token, local_numa_id):
+    """Payload geometry, read only after the task's existing completion fence.
+
+    This counts host/device KV payload, excluding directory headers and the
+    additional GPU staging gather/scatter. NUMA locality is relative to the
+    worker's actual GPU memory node, independently of its CPU binding.
+    """
+    total = sum(valid for _, _, valid in items) * bytes_per_token
+    local = sum(valid for page, _, valid in items if page.numa_id == local_numa_id) * bytes_per_token
+    return {"payload_bytes": total, "local_payload_bytes": local,
+            "remote_payload_bytes": total - local}
+
+
 @dataclass
 class PoolCopyTask:
     controller: object

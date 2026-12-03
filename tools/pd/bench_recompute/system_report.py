@@ -18,7 +18,8 @@ from pathlib import Path
 
 TIMINGS = ("t_p_prefill", "t_p_d2h_commit", "t_proxy_d_queue",
            "t_d_h2d_install", "t_d_step2")
-KEYS = ("variant_id", "repeat", "load_kind", "load_level", "case_id", "cohort", "purpose")
+KEYS = ("variant_id", "repeat", "load_kind", "load_level", "case_id", "cohort", "purpose",
+        "experiment_id", "cell_id", "experiment_phase")
 POLICY_FIELDS = {"schema_version", "min_repeats", "min_quality_cases",
     "min_baseline_task_accuracy", "max_task_accuracy_drop", "min_success_rate",
     "min_ttft_reduction_pct", "required_variant_ids", "required_benefit_strata"}
@@ -349,7 +350,9 @@ def summarize_diagnostics(records):
 
 def _key(record, *, with_job=False):
     fields = ("variant_id", "repeat", "load_kind", "load_level")
-    return tuple(record[k] for k in fields + (("job_id",) if with_job else ()))
+    key = tuple(record[k] for k in fields) + tuple(record.get(k, "") for k in
+                                                  ("experiment_id", "cell_id", "experiment_phase"))
+    return key + ((record["job_id"],) if with_job else ())
 
 
 def _pairs(records):
@@ -368,7 +371,7 @@ def _compare(records):
     grouped = defaultdict(list)
     for key, pair in indexed.items():
         representative = pair.get("a", pair.get("b"))
-        grouped[(key[:4], representative["cohort"])].append(pair)
+        grouped[(key[:-1], representative["cohort"])].append(pair)
     for (key, cohort), pairs in sorted(grouped.items()):
         a, b, savings, agreements = [], [], [], []
         wrong_identity = 0
@@ -377,7 +380,7 @@ def _compare(records):
                 continue
             left, right = pair["a"], pair["b"]
             fields = ["case_id", "purpose", "cohort", "input_tokens", "requested_output_tokens",
-                      "prompt_sha256", "expected_token_ids"]
+                      "prompt_sha256", "expected_token_ids", "experiment_sha256", "implementation_sha256"]
             if left.get("workload_sha256") is not None and right.get("workload_sha256") is not None:
                 fields.append("workload_sha256")
             for field in fields:
@@ -395,7 +398,8 @@ def _compare(records):
         median_a = statistics.median(a) if a else None
         median_b = statistics.median(b) if b else None
         output.append({"variant_id": key[0], "repeat": key[1], "load_kind": key[2],
-            "load_level": key[3], "cohort": cohort,
+            "load_level": key[3], "experiment_id": key[4], "cell_id": key[5],
+            "experiment_phase": key[6], "cohort": cohort,
             "planned_pairs": len(pairs), "paired_attempts": sum(set(p) == {"a", "b"} for p in pairs),
             "unpaired_jobs": sum(set(p) != {"a", "b"} for p in pairs),
             "mismatched_job_identity": wrong_identity, "successful_pairs": len(a),
@@ -558,7 +562,7 @@ def summarize(records, *, policy=None) -> dict:
     strata = defaultdict(list)
     for record in measured:
         groups[record["group"]].append(record)
-        strata[(record["group"], *(record[k] for k in KEYS))].append(record)
+        strata[(record["group"], *(record.get(k, "") for k in KEYS))].append(record)
     comparisons, quality = _compare(measured), _quality(measured)
     r1 = _r1_result(records)
     return {"schema_version": 1,

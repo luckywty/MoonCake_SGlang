@@ -50,6 +50,7 @@ def stream_shared_pool(
     recompute_policy=None,
     prefill_capabilities=None,
     decode_capabilities=None,
+    copy_payloads=None,
 ):
     from .client import RemoteCapacityError, response
     from .recompute_protocol import RECOMPUTE_PREFILL_OP, recompute_policy as normalize_policy
@@ -131,6 +132,8 @@ def stream_shared_pool(
         if installed.get("transfer_id") != request.transfer_id:
             raise ValueError("incorrect shared-pool installation acknowledgment")
         metrics.update(installed.get("timings", {}))
+        if copy_payloads is not None:
+            copy_payloads.update(installed.get("copy_payloads", {}))
         for index in range(1, request.max_tokens):
             item = response(d, "token")
             from .protocol import _token

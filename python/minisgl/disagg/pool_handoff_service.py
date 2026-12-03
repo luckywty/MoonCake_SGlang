@@ -10,7 +10,7 @@ from minisgl.core import Req, SamplingParams
 from minisgl.scheduler.utils import PendingReq
 
 from .control import StartRequest
-from .pool_handoff_copy import PoolCopyTask
+from .pool_handoff_copy import PoolCopyTask, copy_payload_accounting
 from .pool_handoff_protocol import HandoffDescriptor, HandoffDescriptorV2, parse_handoff_descriptor
 from .recompute_protocol import RECOMPUTE_PREFILL_OP
 from .recompute_service import RecomputeServiceMixin
@@ -80,6 +80,7 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
         ctx.pool_future = ctx.pool_task = ctx.pool_token = None
         ctx.pool_claimed = False
         ctx.pool_metrics = {}
+        ctx.pool_copy_payloads = {}
         ctx.recompute_policy = policy
         ctx.fragment_grant = ctx.fragment_release = None
         ctx.recompute_diagnostics = {"version": 1}
@@ -283,9 +284,15 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
         elif ctx.phase == "pool_row":
             self._pool_prefill_row(ctx)
         elif ctx.phase == "pool_restore":
+            if self.recompute_enabled:
+                ctx.pool_copy_payloads["exact_prefix_restore"] = copy_payload_accounting(
+                    ctx.pool_task.items, self.s.layout.bytes_per_token, self.numa_id)
             ctx.pool_task = None
             self._dram_enqueue_prefill(ctx)
         elif ctx.phase == "pool_writing":
+            if self.recompute_enabled:
+                ctx.pool_copy_payloads["prefill_offload"] = copy_payload_accounting(
+                    ctx.pool_task.items, self.s.layout.bytes_per_token, self.numa_id)
             self.dram_controller.stats["offloaded_tokens"] += sum(i[2] for i in ctx.pool_task.items)
             ctx.pool_task = None  # Barrier 1: every D2H batch event has completed.
             self._pool_rpc(ctx, "commit_and_pin", handoff_pin_token=ctx.pool_token)
@@ -304,6 +311,9 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
         elif ctx.phase == "pool_claim" and self._pool_collect(ctx) is not False:
             self._pool_install(ctx)
         elif ctx.phase == "pool_loading":
+            if self.recompute_enabled:
+                ctx.pool_copy_payloads["decode_install"] = copy_payload_accounting(
+                    ctx.pool_task.items, self.s.layout.bytes_per_token, self.numa_id)
             self._pool_finish_loading(ctx)
         elif ctx.phase == "pool_input_fence" and self._installation_ready(ctx):
             ctx.install_event = None
@@ -321,8 +331,11 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
             self.stats["decode_cache_hit_requests"] += bool(ctx.decode_prefix_len)
             self.s.decode_manager.filter_reqs([ctx.req])
             ctx.phase, ctx.pool_decode_started = "decode", time.monotonic()
-            ctx.session.emit({"status": "installed", "transfer_id": ctx.request.transfer_id,
-                              "timings": dict(ctx.pool_metrics)})
+            reply = {"status": "installed", "transfer_id": ctx.request.transfer_id,
+                     "timings": dict(ctx.pool_metrics)}
+            if self.recompute_enabled:
+                reply["copy_payloads"] = dict(ctx.pool_copy_payloads)
+            ctx.session.emit(reply)
 
     def _pool_emit_descriptor(self, ctx):
         plan = ctx.pool_plan
@@ -347,7 +360,12 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
                 "diagnostics": ctx.recompute_diagnostics})
         ctx.phase = "pool_wait_adopt"
         self._free_pages(ctx)
-        ctx.session.emit({"status": "pool_handoff", "descriptor": descriptor.to_object()})
+        reply = {"status": "pool_handoff", "descriptor": descriptor.to_object()}
+        if self.recompute_enabled:
+            # Optional observation envelope: strict v1/v2 descriptor fields stay unchanged.
+            reply.update(copy_payloads=dict(ctx.pool_copy_payloads),
+                         recompute_diagnostics=ctx.recompute_diagnostics)
+        ctx.session.emit(reply)
 
     def _pool_finish_loading(self, ctx):
         self.dram_controller.stats["restored_tokens"] += ctx.transfer_tokens

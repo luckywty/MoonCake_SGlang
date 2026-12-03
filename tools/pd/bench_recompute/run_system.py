@@ -40,6 +40,11 @@ def build_parser():
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--mode", choices=("measure", "r1_gate", "diagnostic"), default="measure")
     p.add_argument("--enable-recompute", action="store_true")
+    p.add_argument("--b-strategy", choices=("selective", "accurate"), default="selective",
+                   help="Explicit B mechanism control; accurate sends policy=None on enabled Workers")
+    p.add_argument("--experiment-manifest", type=Path, help="Frozen length/coverage manifest")
+    p.add_argument("--cell-id", help="One cell from --experiment-manifest")
+    p.add_argument("--experiment-phase", choices=("pilot", "measure", "mechanism", "r1_gate", "diagnostic"))
     p.add_argument("--ratio", type=float, default=0.15)
     p.add_argument("--check-layer", type=int, default=1)
     p.add_argument("--repeat", type=int, default=0, help="Independent fresh-server repeat index")
@@ -64,6 +69,8 @@ def build_parser():
 
 
 def variant_id(args):
+    if args.group == "b" and getattr(args, "b_strategy", "selective") == "accurate":
+        return "accurate"
     return f"layer{args.check_layer}-r{args.ratio:g}"
 
 
@@ -82,6 +89,9 @@ def make_schedule(args, cases):
         raise ValueError("r1_gate/diagnostic modes require the B P/D frontend")
     if args.group == "b" and not args.enable_recompute:
         raise ValueError("B recompute is opt-in; pass --enable-recompute")
+    if getattr(args, "b_strategy", "selective") == "accurate" and (
+            args.group != "b" or args.mode != "measure"):
+        raise ValueError("B accurate strategy is only a B measure control")
     if args.mode != "measure":
         offsets = [None] * len(cases)
     elif args.load_kind == "closed_loop":
@@ -164,7 +174,14 @@ def _record(case, args, *, origin, job_id, phase, policy, planned=None, started=
     return {"schema_version": 1, "request_id": str(uuid4()), "job_id": job_id,
         "group": args.group, "case_id": case.case_id, "purpose": case.purpose,
         "cohort": case.cohort, "phase": phase, "variant_id": variant_id(args),
-        "ratio": policy["ratio"] if policy is not None else args.ratio,
+        "ratio": (None if args.group == "b" and policy is None else
+                  policy["ratio"] if policy is not None else args.ratio),
+        "execution_strategy": ("official" if args.group == "a" else
+                               "selective" if policy is not None else "accurate"),
+        "experiment_id": getattr(args, "experiment_id", ""),
+        "experiment_sha256": getattr(args, "experiment_sha256", None),
+        "cell_id": getattr(args, "cell_id", None) or "",
+        "experiment_phase": getattr(args, "experiment_phase", None) or "",
         "check_layer": args.check_layer, "repeat": args.repeat,
         "load_kind": args.load_kind, "load_level": (str(args.concurrency)
             if args.load_kind == "closed_loop" else f"{args.qps:g}"),
@@ -197,6 +214,9 @@ async def measure(url, case, args, *, origin, job_id, phase, policy, planned=Non
                              headers={"Content-Type": "application/json"}) as response:
             if response.status != 200:
                 raise RuntimeError(f"HTTP {response.status}: {(await response.body())[:1000]!r}")
+            backend = getattr(response, "headers", {}).get("x-bench-backend")
+            if backend is not None:
+                record["backend_index"] = int(backend)
             async for data in sse_data(response.chunks()):
                 if data == "[DONE]":
                     done = True
@@ -214,6 +234,13 @@ async def measure(url, case, args, *, origin, job_id, phase, policy, planned=Non
                             ("REQUEST_ONLY" if meta["handoff_version"] == 2 else "EXACT")):
                         raise ValueError("invalid actual handoff metadata")
                     record["metadata"] = meta
+                    for name, counts in meta.get("copy_payloads", {}).items():
+                        if (name not in ("fragment_restore", "exact_prefix_restore", "prefill_offload", "decode_install")
+                                or not isinstance(counts, dict)
+                                or set(counts) != {"payload_bytes", "local_payload_bytes", "remote_payload_bytes"}
+                                or any(type(v) is not int or v < 0 for v in counts.values())
+                                or counts["payload_bytes"] != counts["local_payload_bytes"] + counts["remote_payload_bytes"]):
+                            raise ValueError("invalid completed KV copy payload accounting")
                     record["timings"].update(_validate_timings(meta.get("pd_timings", {})))
                     continue
                 if "pd_timings" in item:
@@ -257,8 +284,13 @@ async def run_experiment(args, *, transport=http_request, fetch=get_json):
     from dataclasses import replace
     from tools.pd.bench_recompute.system_report import load_system_policy, summarize
     from tools.pd.bench_recompute.system_observation import summarize_observations
+    from tools.pd.bench_recompute.length_coverage import (
+        cell_file, implementation_fingerprint, prepare_run, request_observation,
+        validate_cell_health, validate_run,
+    )
 
     cases = load_system_cases(args.workload)
+    cell, held_out = prepare_run(args, cases)
     if any(len(case.expected_token_ids) > args.output_tokens for case in cases):
         raise ValueError("quality labels must fit the strict output length")
     schedule = make_schedule(args, cases)
@@ -274,6 +306,8 @@ async def run_experiment(args, *, transport=http_request, fetch=get_json):
                   policy_sha256=sha256_file(args.quality_policy) if args.quality_policy else None,
                   schedule=[{"offset_s": offset, "case_id": cases[index].case_id}
                             for offset, index in schedule])
+    if cell is not None:
+        config["implementation_files"], config["implementation_sha256"] = implementation_fingerprint()
     if args.group == "a":
         config["external_precondition"] = (
             "Restart both official Workers before each source-only invocation; "
@@ -292,6 +326,13 @@ async def run_experiment(args, *, transport=http_request, fetch=get_json):
     if hashlib.sha256(frozen_workload).hexdigest() != config["workload_sha256"]:
         raise ValueError("workload changed while freezing the experiment")
     (output / "workload.jsonl").write_bytes(frozen_workload)
+    if cell is not None:
+        raw_manifest = args.experiment_manifest.read_bytes()
+        if hashlib.sha256(raw_manifest).hexdigest() != args.experiment_sha256:
+            raise ValueError("experiment manifest changed while freezing")
+        (output / "experiment-manifest.json").write_bytes(raw_manifest)
+        (output / "warmup-workload.jsonl").write_bytes(cell_file(
+            args.experiment_manifest, cell["warmup"]).read_bytes())
     if policy is not None:
         frozen = args.quality_policy.read_bytes()
         if hashlib.sha256(frozen).hexdigest() != getattr(policy, "sha256", None):
@@ -336,38 +377,61 @@ async def run_experiment(args, *, transport=http_request, fetch=get_json):
         record["run_id"] = run_id
         record["policy_sha256"] = config["policy_sha256"]
         record["workload_sha256"] = config["workload_sha256"]
+        if cell is not None:
+            record["implementation_sha256"] = config["implementation_sha256"]
+            record["length_coverage"] = request_observation(record)
         records.append(record)
 
     background = None
     pending = []
     window_start = window_end = None
     phase = "r1_gate" if args.mode == "r1_gate" else args.mode
-    requested = None if args.group == "a" else _policy(args, 1.0 if args.mode == "r1_gate" else None)
+    requested = (None if args.group == "a" or args.b_strategy == "accurate" else
+                 _policy(args, 1.0 if args.mode == "r1_gate" else None))
     try:
         before = await health_sample()
         validate_health(before, args)
+        if cell is not None:
+            validate_cell_health(before, args.group)
         report["health_before"] = before
         # Unique source content only; accurate target requests are forbidden here.
         sources = list(dict.fromkeys(case.source_token_ids for case in cases))
         old_output = args.output_tokens
         args.output_tokens = 2
         try:
+            source_dispatch = []
             for index, source in enumerate(sources):
-                case = replace(cases[0], case_id=f"source-{index}", input_token_ids=source,
-                               matches=(), purpose="synthetic", expected_token_ids=())
-                record = await perform(case, f"source-{index}", "source_warmfill", None)
-                if not record["ok"]:
-                    raise RuntimeError("source warmfill failed; formal requests were not started")
-            for index in range(args.warmup):
+                for replica in range(2 if cell is not None and args.group == "a" else 1):
+                    source_job = (f"source-{index}-{replica}" if cell is not None and args.group == "a"
+                                  else f"source-{index}")
+                    case = replace(cases[0], case_id=source_job, input_token_ids=source,
+                                   matches=(), purpose="synthetic", expected_token_ids=())
+                    record = await perform(case, source_job, "source_warmfill", None)
+                    source_dispatch.append(record.get("backend_index"))
+                    if not record["ok"]:
+                        raise RuntimeError("source warmfill failed; formal requests were not started")
+            if cell is not None:
+                report["source_preparation"] = {"backend_indices": source_dispatch,
+                    "source_requests": len(source_dispatch), "output_tokens": 2}
+                if args.group == "a" and sorted(source_dispatch, key=str) != [0, 1]:
+                    raise ValueError("source warmfill did not confirm both A Unified backends")
+                if args.group == "b":
+                    ready = (await health_sample()).get("directory", {})
+                    if (ready.get("ready_pages", 0) < 512
+                            or ready.get("fragment_index", {}).get("contents") != 32):
+                        raise ValueError("fixed 8192-token source is not fully READY/registered")
+            for index in range(0 if held_out else args.warmup):
                 source = sources[index % len(sources)]
                 case = replace(cases[0], case_id=f"warmup-{index}", input_token_ids=source,
                                matches=(), purpose="synthetic", expected_token_ids=())
-                warm_policy = (_policy(args, 1.0 if args.mode == "r1_gate" else None)
-                               if args.group == "b" else None)
+                warm_policy = requested
                 if not (await perform(case, f"warmup-{index}", "warmup", warm_policy))["ok"]:
                     raise RuntimeError("source-only warmup failed")
         finally:
             args.output_tokens = old_output
+        for index, warm in enumerate(held_out):
+            if not (await perform(warm, f"warmup-{index}", "warmup", requested))["ok"]:
+                raise RuntimeError("held-out same-shape warmup failed")
         if args.group == "b":
             async with transport(args.url.rstrip("/") + "/observations/reset", method="POST",
                                  body=b"{}", timeout=args.timeout,
@@ -510,6 +574,10 @@ async def run_experiment(args, *, transport=http_request, fetch=get_json):
         report["observations"] = summarize_observations(health_records, records,
             window_start=report.get("health_window_start"), final_health=report.get("health_after"))
         report["summary"] = summarize(records, policy=policy)
+        if cell is not None:
+            report["length_coverage"] = validate_run(records, report.get("health_before"),
+                report.get("health_window_start"), report.get("health_after"), group=args.group,
+                strategy=args.b_strategy, expected_count=len(schedule))
         save(output / "report.json", report)
     return report
 

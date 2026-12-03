@@ -16,7 +16,7 @@ from minisgl.recompute.executor import selected_count
 from minisgl.recompute.reference import build_plan
 
 from .fragment_copy import FragmentReadRelease
-from .pool_handoff_copy import PoolCopyTask
+from .pool_handoff_copy import PoolCopyTask, copy_payload_accounting
 from .pool_handoff_protocol import HandoffCapabilities, require_recompute_capabilities
 from .recompute_protocol import RecomputeRequestPolicy
 from .shared_dram_pool import SharedPage
@@ -80,6 +80,9 @@ class RecomputeServiceMixin:
             raise RuntimeError("cannot silently fall back after a fragment grant")
         ctx.recompute_policy = None
         ctx.recompute_diagnostics = {"version": 1, "fallback_reason": reason}
+        if hasattr(ctx, "fragment_matches"):
+            ctx.recompute_diagnostics["metrics"] = {
+                "matched_tokens": sum(m.length for m in ctx.fragment_matches)}
         ctx.phase = "pool_hash"
 
     def _recompute_row(self, ctx):
@@ -203,6 +206,9 @@ class RecomputeServiceMixin:
             self._recompute_row(ctx)
         elif phase == "pool_fragment_loading":
             ctx.fragment_load_ms = (time.monotonic() - ctx.fragment_loading_started) * 1000
+            if getattr(self, "recompute_enabled", False):
+                ctx.pool_copy_payloads["fragment_restore"] = copy_payload_accounting(
+                    ctx.pool_task.items, self.s.layout.bytes_per_token, self.numa_id)
             ctx.pool_task = None  # The PoolCopyTask completion Event was observed.
             ctx.fragment_release = FragmentReadRelease(
                 self.dram_pool.client, ctx.fragment_grant, _CompletedRead(),
