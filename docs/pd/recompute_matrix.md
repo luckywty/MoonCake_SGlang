@@ -1,5 +1,8 @@
 # B0 / B1 / B2 实验矩阵补测
 
+已完成的 [2026-12-14 实验总结](results/length-coverage-1k-4k-20261214-01/README.md)
+包含 108 次正式运行的汇总、27 对同批次 B0/B2 测量和 12 组输出校验。
+
 推荐通过 [run_matrix.sh](../../tools/pd/bench_recompute/run_matrix.sh) 启动
 [run_matrix.py](../../tools/pd/bench_recompute/run_matrix.py)。默认只做离线审计并生成计划。
 只有显式传入 `--execute` 才会启动推理服务。原始实验目录只读。

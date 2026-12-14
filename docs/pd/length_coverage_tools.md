@@ -1,6 +1,7 @@
 # 长度 × 素材覆盖率实验工具
 
-实现依据：[实验设计](length_coverage_experiment.md)。本文描述可运行的工具；没有提供本实验的 GPU 结果。
+实现依据为[实验设计](length_coverage_experiment.md)。本文描述实验工具，B 组内的 GPU 实测结果见
+[1K–4K 选择性重算实验总结](results/length-coverage-1k-4k-20261214-01/README.md)。
 选择性重算继续默认关闭，原 P5 工作负载、E0/E1/E2 和严格 v1/v2 描述符保持兼容。
 
 ## 入口与冻结数据

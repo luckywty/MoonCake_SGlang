@@ -9,6 +9,11 @@
 [Host 中转说明](docs/pd/host_dram_transfer.md)。
 Python 包名和命令入口仍为 `minisgl`。
 
+**[1K–4K 选择性 KV 重算实验结果（2026-12-14）](docs/pd/results/length-coverage-1k-4k-20261214-01/README.md)**
+
+在 Qwen3-8B 单并发合成负载下，4K 输入、75% 素材覆盖率时，逐层加载方案相对完整 Prefill 的首 token 延迟 P50 降低 43.33%。
+报告同时给出短输入的吞吐回退、输出差异和逐轮配对数据。
+
 新增 **P 本地 HBM 页面哈希链索引**：`cache_aware` 通过后台同步的页元数据选路，
 替代逐请求向候选 P 查询 Radix 的 RPC；实际执行仍由 Worker Radix 匹配并锁定。
 页面身份使用带模型、布局与 namespace 的 SHA-256 链，分词及请求哈希移入独立 CPU 进程。

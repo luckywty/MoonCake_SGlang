@@ -1,0 +1,13 @@
+input_tokens,coverage_pct,hit_tokens,unique_inputs,r1_reference_pairs,r1_reference_different,b1_b2_pairs,b1_b2_different,b0_reference_pairs,b0_reference_different,b2_repeat_inconsistent_inputs,b2_reference_different_inputs,b2_reference_first_token_different_inputs
+1024,0,0,16,16,0,48,0,48,0,0,0,0
+1024,25,256,16,16,0,48,0,48,0,0,7,0
+1024,50,512,16,16,0,48,0,48,0,0,5,3
+1024,75,768,16,16,0,48,0,48,0,0,10,3
+2048,0,0,16,16,0,48,0,48,0,0,0,0
+2048,25,512,16,16,0,48,0,48,0,0,3,0
+2048,50,1024,16,16,0,48,0,48,0,0,4,2
+2048,75,1536,16,16,0,48,0,48,0,0,5,0
+4096,0,0,16,16,0,48,0,48,0,0,0,0
+4096,25,1024,16,16,0,48,0,48,0,0,2,0
+4096,50,2048,16,16,0,48,0,48,0,0,5,0
+4096,75,3072,16,16,0,48,0,48,0,0,3,0
