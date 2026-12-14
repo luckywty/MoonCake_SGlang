@@ -11,13 +11,14 @@ import argparse
 import asyncio
 import importlib.metadata
 import os
-from pathlib import Path
 import resource
 import signal
 import socket
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
+from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 if str(REPO) not in sys.path:
@@ -25,7 +26,12 @@ if str(REPO) not in sys.path:
 
 from tools.pd.bench_ab.common import OFFICIAL_SHA, get_json, model_geometry, token_digest  # noqa: E402
 from tools.pd.bench_recompute.length_coverage import (  # noqa: E402
-    RESOURCES, cell_file, encoded, implementation_fingerprint, load_cell, load_manifest,
+    RESOURCES,
+    cell_file,
+    encoded,
+    implementation_fingerprint,
+    load_cell,
+    load_manifest,
 )
 
 
@@ -40,6 +46,11 @@ def build_parser():
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--gate-root", type=Path, help="Raw r1 artifacts, required before measure/mechanism execution")
     p.add_argument("--execute", action="store_true", help="Actually start GPU services; absent only writes plan")
+    add_runtime_arguments(p)
+    return p
+
+
+def add_runtime_arguments(p):
     p.add_argument("--gpus", default="0,1")
     p.add_argument("--prefill-cpus", default="33-38")
     p.add_argument("--decode-cpus", default="49-54")
@@ -52,7 +63,6 @@ def build_parser():
     p.add_argument("--startup-timeout", type=float, default=600)
     p.add_argument("--request-timeout", type=float, default=300)
     p.add_argument("--shutdown-timeout", type=float, default=45)
-    return p
 
 
 def cpus(value):
@@ -118,8 +128,7 @@ def commands(args, cell, *, group, strategy, repeat, directory):
     return {"workers": server, "frontend": frontend, "client": client}
 
 
-def build_plan(args):
-    manifest, sha = load_manifest(args.manifest)
+def validate_runtime_options(args):
     gpu_ids = args.gpus.split(",")
     if (args.repeats < 1 or len(gpu_ids) != 2 or len(set(gpu_ids)) != 2
             or any(not i.isdigit() for i in gpu_ids)):
@@ -133,6 +142,11 @@ def build_plan(args):
     masks = [cpus(v) for v in (args.prefill_cpus, args.decode_cpus, args.frontend_cpus)]
     if any(masks[i] & masks[j] for i in range(3) for j in range(i)):
         raise ValueError("worker/frontend CPU masks must be disjoint")
+
+
+def build_plan(args):
+    manifest, sha = load_manifest(args.manifest)
+    validate_runtime_options(args)
     selected = [c for c in manifest["cells"] if not args.cells or c["cell_id"] in args.cells]
     if args.cells and (len(set(args.cells)) != len(args.cells)
                        or set(args.cells) != {c["cell_id"] for c in selected}):
@@ -165,6 +179,19 @@ def build_plan(args):
         "formal_requests": sum(j["formal_requests"] for j in jobs) * (2 if args.phase == "r1_gate" else 1),
         "freshness": "new Workers and pool for every job; frontend stops before launcher",
         "quality_gate": "UNASSESSED", "performance_gate": "UNASSESSED"}
+
+
+def check_ports(ports):
+    """Probe reusable listeners, allowing closed connections in TIME_WAIT."""
+    with ExitStack() as listeners:
+        for port in ports:
+            listener = listeners.enter_context(socket.socket())
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                listener.bind(("127.0.0.1", port))
+                listener.listen(1)
+            except OSError as exc:
+                raise OSError(exc.errno, f"planned service port 127.0.0.1:{port}: {exc}") from exc
 
 
 def preflight(args):
@@ -204,7 +231,9 @@ def preflight(args):
     state = {"allowed_cpus": sorted(allowed), "cpu_masks": [sorted(m) for m in masks],
         "gpus": selected, "nvidia_smi_topology": subprocess.check_output(["nvidia-smi", "topo", "-m"], text=True),
         "memory_available_bytes": meminfo.get("MemAvailable"), "shm_available_bytes": shm.f_bavail * shm.f_frsize,
-        "memlock_soft_hard": list(lock), "model_geometry": geometry, "official_head": official_head,
+        "memlock_soft_hard": list(lock),
+        "cuda_registration_gate": "Workers must register every complete shared-pool segment; memlock is diagnostic only",
+        "model_geometry": geometry, "official_head": official_head,
         "status": Path("/proc/self/status").read_text(), "versions": {}}
     for name in ("torch", "flashinfer-python", "transformers", "minisgl"):
         try:
@@ -219,25 +248,27 @@ def preflight(args):
     needed = RESOURCES["dram_bytes"]
     if state["shm_available_bytes"] < needed or (state["memory_available_bytes"] or 0) < needed:
         raise ValueError("current RAM or /dev/shm cannot cover the fixed 32 GiB pool")
-    if lock[0] != resource.RLIM_INFINITY and lock[0] < needed:
-        raise ValueError("current memlock soft limit cannot cover the fixed shared pool")
+    # RLIMIT_MEMLOCK alone does not predict cudaHostRegister success. Workers
+    # register the complete pool in SharedRelayPool.register_cuda(), and fail
+    # startup if registration fails; there is no unpinned fallback.
     if state["memory.max"] not in (None, "max") and state["memory.current"] is not None:
         if int(state["memory.max"]) - int(state["memory.current"]) < needed:
             raise ValueError("current cgroup remaining memory cannot cover the shared pool")
-    # Check both systems' planned ports, without touching any preexisting service.
-    for port in (args.port, args.base_control_port, args.base_control_port + 2,
-                 args.official_port, args.official_port + 10):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", port))
+    ports = (args.port, args.base_control_port, args.base_control_port + 2)
+    if args.phase != "matrix":
+        ports += (args.official_port, args.official_port + 10)
+    check_ports(ports)
     return state
 
 
-def verify_gate(args, plan):
+def verify_gate(args, plan, *, runs=None):
     from tools.pd.bench_recompute.report_length_coverage import gate_coverage, read_runs
 
-    if args.gate_root is None:
-        raise ValueError("formal measure/mechanism requires --gate-root with complete raw r1 evidence")
-    covered = gate_coverage(read_runs([args.gate_root], args.manifest))
+    if runs is None:
+        if args.gate_root is None:
+            raise ValueError("formal measure/mechanism requires --gate-root with complete raw r1 evidence")
+        runs = read_runs([args.gate_root], args.manifest)
+    covered = gate_coverage(runs)
     _, implementation = implementation_fingerprint()
     for cid in plan["selected_cells"]:
         _, _, _, cases, _ = load_cell(args.manifest, cid)

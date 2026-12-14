@@ -1,8 +1,8 @@
 """Opt-in whole-prompt fusion batches on the existing shared-pool service.
 
-GPU pages are reserved exactly once and remain request-private. PoolCopyTask
-owns the source DMA barrier; the independent source grant is released before
-forward completion. Exact and fused batches share one serial Engine owner.
+GPU pages are reserved exactly once and remain request-private. The CUDA driver
+restores one future layer while the current layer computes. Source grants use
+the transfer completion fence. Exact and fused batches share one Engine owner.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from .fragment_copy import FragmentReadRelease
 from .pool_handoff_copy import PoolCopyTask, copy_payload_accounting
 from .pool_handoff_protocol import HandoffCapabilities, require_recompute_capabilities
 from .recompute_protocol import RecomputeRequestPolicy
+from .recompute_pipeline import LayeredKVRestore
 from .shared_dram_pool import SharedPage
 from .transfer import TransferBackendUnavailable, TransferCapacityError
 
@@ -123,8 +124,15 @@ class RecomputeServiceMixin:
             for i, page in enumerate(record["pages"]):
                 items.append((claimed[page["numa_id"], page["slot_id"], page["generation"]],
                               hint.target_start + i * 16, 16))
-        ctx.pool_task = PoolCopyTask(self.dram_controller, row, tuple(items))
+        ctx.fragment_items = tuple(items)
         ctx.fragment_loading_started = time.monotonic()
+        ctx.layered_restore = (s.device.type == "cuda"
+                               and getattr(s, "recompute_driver", None) is not None)
+        if ctx.layered_restore:
+            ctx.recompute_ready_at = time.monotonic()
+            ctx.phase = "pool_recompute_ready"
+            return
+        ctx.pool_task = PoolCopyTask(self.dram_controller, row, ctx.fragment_items)
         ctx.phase = "pool_fragment_loading"
 
     def _relocate_fragments(self, ctx):
@@ -260,6 +268,9 @@ class RecomputeServiceMixin:
         contexts = self._select_recompute_batch()
         if not contexts:
             return False
+        pipelined = all(getattr(ctx, "layered_restore", False) for ctx in contexts)
+        if pipelined and not self.dram_controller.free["read"]:
+            return False
         self._recompute_batch_sequence += 1
         sequence = self._recompute_batch_sequence
         requests = [ctx.req for ctx in contexts]
@@ -272,9 +283,19 @@ class RecomputeServiceMixin:
         self.stats["recompute_requests"] = self.stats.get("recompute_requests", 0) + len(contexts)
         self.stats["recompute_batch_tokens"] = self.stats.get("recompute_batch_tokens", 0) + total
         forward_started = time.monotonic()
+        pipeline = None
         try:
-            for ctx in contexts:
-                self._relocate_fragments(ctx)
+            if pipelined:
+                pipeline = LayeredKVRestore(self.dram_controller, contexts,
+                                            profile=self.recompute_profile_enabled)
+                for ctx in contexts:
+                    ctx.pool_task = pipeline
+                    ctx.fragment_release = FragmentReadRelease(
+                        self.dram_pool.client, ctx.fragment_grant, pipeline,
+                        resources=(pipeline, ctx.pool_plan["source_pages"]), executor=self.io)
+            else:
+                for ctx in contexts:
+                    self._relocate_fragments(ctx)
             batch = Batch(requests, "prefill")
             batch.padded_reqs = list(requests)
             batch.input_ids = torch.cat([req.input_ids for req in requests]).to(self.s.device)
@@ -287,15 +308,31 @@ class RecomputeServiceMixin:
             ])
             plans = tuple(ctx.recompute_plan for ctx in contexts)
             callback = getattr(self.s, "recompute_forward_batch", None)
-            output = (callback(batch, plans) if callable(callback)
-                      else self.s.recompute_forward(batch, plans[0]))
+            loader_args = {"layer_loader": pipeline} if pipeline is not None else {}
+            output = (callback(batch, plans, **loader_args) if callable(callback)
+                      else self.s.recompute_forward(batch, plans[0], **loader_args))
+            if pipeline is not None:
+                pipeline.seal()
             self._wait_compute(output.copy_done_event)
             driver = getattr(self.s, "recompute_driver", None)
             profile = (driver.collect_profile(output.copy_done_event)
                        if driver is not None else {"timings": {}, "metrics": {}})
+            if pipeline is not None:
+                pipeline.progress()
+                observations = pipeline.collect_profile()
+                profile["timings"].update(observations["timings"])
+                profile["metrics"].update(observations["metrics"])
+                loaded_token_bytes = self.s.layout.bytes_per_token * (
+                    pipeline.layers - pipeline.check_layer) // pipeline.layers
+                for ctx in contexts:
+                    ctx.pool_copy_payloads["fragment_restore"] = copy_payload_accounting(
+                        ctx.fragment_items, loaded_token_bytes, self.numa_id)
+                    ctx.pool_task = None
         except TransferBackendUnavailable:
             raise
         except Exception as exc:
+            if pipeline is not None:
+                pipeline.seal()
             self._fence_failed_compute()
             for ctx in contexts:
                 ctx.success = False
@@ -314,7 +351,7 @@ class RecomputeServiceMixin:
                 "ratio": ctx.recompute_policy.ratio, "batch_sequence": sequence,
                 "batch_size": len(contexts), "batch_tokens": total,
                 **profile["metrics"]}, "timings": {
-                "source_restore_ms": ctx.fragment_load_ms,
+                **({} if pipeline is not None else {"source_restore_ms": ctx.fragment_load_ms}),
                 "relocate_forward_sample_ms": elapsed,
                 "ready_wait_ms": max(0.0, (forward_started - ctx.recompute_ready_at) * 1000),
                 **profile["timings"]}}

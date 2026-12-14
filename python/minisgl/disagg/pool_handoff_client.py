@@ -48,6 +48,7 @@ def stream_shared_pool(
     on_prefill_done=None,
     directory=None,
     recompute_policy=None,
+    force_full_prefill=False,
     prefill_capabilities=None,
     decode_capabilities=None,
     copy_payloads=None,
@@ -56,6 +57,8 @@ def stream_shared_pool(
     from .recompute_protocol import RECOMPUTE_PREFILL_OP, recompute_policy as normalize_policy
 
     policy = normalize_policy(recompute_policy)
+    if type(force_full_prefill) is not bool or force_full_prefill and policy is not None:
+        raise ValueError("full accurate Prefill requires a boolean flag and no recompute policy")
     cancelled = cancel if cancel is not None else Event()
     metrics = timings if timings is not None else {}
     manifest = SharedDramManifest.from_json(Path(identity["manifest"]).read_text())
@@ -72,17 +75,25 @@ def stream_shared_pool(
     attempts = busy = 0
     rpc_time = backoff_time = 0.0
     try:
-        if policy is not None:
+        if policy is not None or force_full_prefill:
             # Reject an incompatible P/D pair before requesting any Prefill work.
             require_recompute_capabilities(prefill_capabilities, decode_capabilities)
             require_recompute_capabilities(directory.call("handoff_capabilities"))
-            p.send({"op": RECOMPUTE_PREFILL_OP, "request": request.to_object(),
-                    "policy": policy.to_object()})
+            if force_full_prefill:
+                p.send({"op": "prefill_private_to_shared_pool", "request": request.to_object()})
+            else:
+                p.send({"op": RECOMPUTE_PREFILL_OP, "request": request.to_object(),
+                        "policy": policy.to_object()})
         else:
             p.send({"op": "prefill_to_shared_pool", "request": request.to_object()})
         descriptor = parse_handoff_descriptor(response(p, "pool_handoff")["descriptor"])
-        if policy is None and descriptor.version != 1:
+        if policy is None and not force_full_prefill and descriptor.version != 1:
             raise ValueError("unsolicited v2 handoff without recompute negotiation")
+        if force_full_prefill and (descriptor.version != 2
+                or descriptor.page_kinds != ("REQUEST_TEMP",) * len(descriptor.pages)
+                or descriptor.diagnostics.get("metrics", {}).get("accurate_full_prefill_tokens")
+                    != len(request.prompt_ids)):
+            raise ValueError("accurate reference did not use fresh private KV")
         if (
             descriptor.request != request
             or descriptor.host_id != manifest.host_id

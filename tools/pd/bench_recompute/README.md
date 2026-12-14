@@ -13,3 +13,8 @@ P5 输入要通过全源内容覆盖校验，不能直接把旧 P1 的 matches �
   `report_length_coverage.py`。默认只生成运行计划，显式 `--execute` 才启动服务；
   冻结输入、held-out warmup、B准确机制对照、原始门禁与完整归档见
   [工具说明](../../../docs/pd/length_coverage_tools.md)。
+
+- B0/B1/B2 补测使用 [run_matrix.sh](run_matrix.sh) 启动 [run_matrix.py](run_matrix.py)，
+  预先检查 Worker 所需的 ninja。入口按原计划复核 45 次历史运行，
+  只安排 12 次 r=1 校验、27 次 B0 和 36 次 B2。预检、分段执行、续跑和报告见
+  [1K–4K 实验说明](../../../docs/pd/recompute_matrix.md)。

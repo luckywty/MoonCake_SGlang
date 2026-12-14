@@ -100,6 +100,9 @@ async def request(url, body):
     {"ignore_eos": False}, {"stream": False}, {"request_id": "invalid"},
     {"benchmark_metadata": {"handoff_version": 2}}, {"recompute_policy": {"ratio": 0.15}},
     {"prompt_token_ids": [1] * 255},
+    {"force_full_prefill": 1},
+    {"force_full_prefill": True, "recompute_policy": {
+        "ratio": 1.0, "check_layer": 1, "min_hit_tokens": 256, "policy_version": 1}},
 ])
 def test_strict_raw_request_rejects_invalid_or_forged_fields(change):
     with pytest.raises(ValueError):

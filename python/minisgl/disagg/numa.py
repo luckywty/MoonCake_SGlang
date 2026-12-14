@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -173,21 +174,26 @@ def bind_worker(node, *, cpu_node=None):
 
 def verify_memory_residency(address, size, node, *, numa_maps=Path("/proc/self/numa_maps")):
     """Check every touched base page while the initializer still maps the segment."""
-    entry = next(
-        (line for line in numa_maps.read_text().splitlines() if line.startswith(f"{address:x} ")),
-        None,
-    )
-    resident = {}
-    if entry is not None:
-        resident = {
-            int(match[1]): int(match[2])
-            for field in entry.split()
-            if (match := re.fullmatch(r"N(\d+)=(\d+)", field))
-        }
     pages = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE
-    if resident.get(node, 0) != pages or sum(resident.values()) != pages:
-        raise RuntimeError(
-            f"NUMA {node} residency check failed: expected {pages} pages; "
-            f"resident={resident}; mapping={entry}"
+    for attempt in range(5):
+        entry = next(
+            (line for line in numa_maps.read_text().splitlines() if line.startswith(f"{address:x} ")),
+            None,
         )
-    return resident
+        resident = {}
+        if entry is not None:
+            resident = {
+                int(match[1]): int(match[2])
+                for field in entry.split()
+                if (match := re.fullmatch(r"N(\d+)=(\d+)", field))
+            }
+        if resident.get(node, 0) == pages and sum(resident.values()) == pages:
+            return resident
+        # A /proc page-table snapshot can briefly miss a resident page. Retry
+        # the observation, but still require every page on the requested node.
+        if attempt < 4:
+            time.sleep(.01)
+    raise RuntimeError(
+        f"NUMA {node} residency check failed: expected {pages} pages; "
+        f"resident={resident}; mapping={entry}"
+    )

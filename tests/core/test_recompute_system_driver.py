@@ -63,10 +63,13 @@ class FakeHTTP:
         if self.mismatch and policy is None and len(ids) == 512 and ids[0] == 2000:
             token += 1
         actual = policy is not None and ids[0] == 2000
-        metadata = {"version": 1, "handoff_version": 2 if actual else 1,
-            "cache_policy": "REQUEST_ONLY" if actual else "EXACT", "pd_timings": {"t_p_prefill": 0.01},
+        full_reference = raw.get("force_full_prefill", False)
+        metadata = {"version": 1, "handoff_version": 2 if actual or full_reference else 1,
+            "cache_policy": "REQUEST_ONLY" if actual or full_reference else "EXACT", "pd_timings": {"t_p_prefill": 0.01},
             "diagnostics": {"version": 1, "metrics": {"selected_tokens": len(ids),
                 "matched_tokens": 256, "batch_size": 2, "batch_sequence": 1}} if actual else None}
+        if full_reference:
+            metadata["diagnostics"] = {"version": 1, "metrics": {"accurate_full_prefill_tokens": len(ids)}}
         frames = [dict(request_id=raw["request_id"], index=i, token_id=token + i,
                        finished=i + 1 == count) for i in range(count - int(self.truncate))]
         frames.append({"benchmark_metadata": metadata})

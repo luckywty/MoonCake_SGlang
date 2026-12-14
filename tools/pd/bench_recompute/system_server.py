@@ -45,7 +45,7 @@ def validate_request(value, *, max_seq_len, vocab_size):
     from minisgl.disagg.recompute_protocol import recompute_policy
 
     allowed = {"prompt_token_ids", "max_tokens", "temperature", "ignore_eos", "stream",
-               "request_id", "recompute_policy"}
+               "request_id", "recompute_policy", "force_full_prefill"}
     if not isinstance(value, dict) or set(value) - allowed:
         raise ValueError("unknown or invalid raw-token request fields")
     ids, count, rid = (value.get(key) for key in
@@ -60,6 +60,9 @@ def validate_request(value, *, max_seq_len, vocab_size):
         raise ValueError("require temperature=0, ignore_eos=true and stream=true")
     if not isinstance(rid, str) or str(UUID(rid)) != rid:
         raise ValueError("request_id must be a canonical UUID")
+    force_full = value.get("force_full_prefill", False)
+    if type(force_full) is not bool or force_full and value.get("recompute_policy") is not None:
+        raise ValueError("force_full_prefill requires a boolean and no recompute policy")
     return tuple(ids), count, rid, recompute_policy(value.get("recompute_policy"))
 
 
@@ -137,7 +140,7 @@ class SharedPoolBackend:
             raise ValueError("D did not acknowledge observation reset")
         return reply
 
-    def _blocking_stream(self, ids, count, rid, policy, metadata, cancelled):
+    def _blocking_stream(self, ids, count, rid, policy, metadata, cancelled, *, force_full_prefill=False):
         from minisgl.disagg.client import response
         from minisgl.disagg.control import Channel, StartRequest, endpoint_address
         from minisgl.disagg.pool_handoff_client import stream_shared_pool
@@ -187,6 +190,7 @@ class SharedPoolBackend:
                 admit, timeout=self.args.timeout, queue_timeout=self.args.timeout, backoff=0.01,
                 queue_slots=self.queue_slots, cancel=cancelled, timings=timings,
                 directory=self.directory, recompute_policy=policy,
+                force_full_prefill=force_full_prefill,
                 prefill_capabilities=self.p_caps.get("handoff_capabilities"),
                 decode_capabilities=self.d_caps.get("handoff_capabilities"),
                 copy_payloads=metadata["copy_payloads"])
@@ -195,7 +199,7 @@ class SharedPoolBackend:
             finally:
                 iterator.close()
 
-    async def stream(self, ids, count, rid, policy, metadata):
+    async def stream(self, ids, count, rid, policy, metadata, *, force_full_prefill=False):
         cancelled, lock = threading.Event(), threading.Lock()
         self.active[rid] = cancelled
         metadata.update(version=1, requested_policy=policy.to_object() if policy else None,
@@ -203,7 +207,8 @@ class SharedPoolBackend:
             d_worker_instance_id=self.d_health.get("instance_id"),
             p_memory_numa_id=self.p_health.get("numa_id"), d_memory_numa_id=self.d_health.get("numa_id"),
             pd_timings={}, copy_payloads={})
-        iterator = self._blocking_stream(ids, count, rid, policy, metadata, cancelled)
+        iterator = self._blocking_stream(ids, count, rid, policy, metadata, cancelled,
+            **({"force_full_prefill": True} if force_full_prefill else {}))
         sentinel = object()
 
         def pull():
@@ -277,7 +282,8 @@ def create_app(backend, args):
     @app.post("/v1/chat/completions")
     async def completions(request: Request):
         try:
-            ids, count, rid, policy = validate_request(await request.json(),
+            raw = await request.json()
+            ids, count, rid, policy = validate_request(raw,
                 max_seq_len=args.max_seq_len, vocab_size=backend.vocab_size)
         except (ValueError, TypeError, AttributeError) as error:
             return JSONResponse({"error": str(error)}, status_code=400)
@@ -286,7 +292,8 @@ def create_app(backend, args):
                                 status_code=429)
         active_ids.add(rid)
         metadata = {}
-        iterator = backend.stream(ids, count, rid, policy, metadata)
+        iterator = backend.stream(ids, count, rid, policy, metadata,
+            **({"force_full_prefill": True} if raw.get("force_full_prefill") else {}))
         closed = False
 
         async def finish():

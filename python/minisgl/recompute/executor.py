@@ -1,9 +1,9 @@
 """Isolated TP=1, eager, whole-prompt Qwen3 execution.
 
 The P1 benchmark and opt-in serving drivers explicitly borrow one model,
-context and private KV slots. Their caller restores source material before
-``forward`` or ``forward_batch``. The executor never mutates a serving Batch
-or Req in place.
+context and private KV slots. Source material can be restored before execution
+or supplied by a per-layer loader during ``forward`` and ``forward_batch``.
+The executor never mutates a serving Batch or Req in place.
 """
 
 from __future__ import annotations
@@ -261,7 +261,8 @@ class SelectiveRecomputeExecutor:
         )
 
     @torch.inference_mode()
-    def forward(self, batch, plan: RecomputePlan, *, capture_kv: bool = False) -> ExecutionResult:
+    def forward(self, batch, plan: RecomputePlan, *, capture_kv: bool = False,
+                layer_loader=None) -> ExecutionResult:
         self._ensure_recovered()
         n = self._validate_batch(batch)
         self._validate_plan(plan, n)
@@ -286,9 +287,15 @@ class SelectiveRecomputeExecutor:
                 x = self.model.model.embed_tokens.forward(dense.input_ids)
                 residual = None
                 for layer_id in range(plan.check_layer):
+                    if layer_loader is not None:
+                        layer_loader.before_layer(layer_id)
                     x, residual = self.model.model.layers.op_list[layer_id].forward(x, residual)
+                    if layer_loader is not None:
+                        layer_loader.after_layer(layer_id)
                     query_counts.append(n)
                     write_counts.append(n)
+                if layer_loader is not None:
+                    layer_loader.before_layer(plan.check_layer)
                 layer = self.model.model.layers.op_list[plan.check_layer]
                 x, residual = layer.input_layernorm.forward(x, residual)
                 attention = layer.self_attn
@@ -331,9 +338,15 @@ class SelectiveRecomputeExecutor:
                 x = attention.o_proj.forward(o.reshape(len(selected), op.qo_attn_dim))
                 x, residual = layer.post_attention_layernorm.forward(x, residual)
                 x = layer.mlp.forward(x)
+                if layer_loader is not None:
+                    layer_loader.after_layer(plan.check_layer)
                 query_counts.append(len(selected))
                 for layer_id in range(plan.check_layer + 1, self.config.num_layers):
+                    if layer_loader is not None:
+                        layer_loader.before_layer(layer_id)
                     x, residual = self.model.model.layers.op_list[layer_id].forward(x, residual)
+                    if layer_loader is not None:
+                        layer_loader.after_layer(layer_id)
                     query_counts.append(len(selected))
                     write_counts.append(len(selected))
                 x = self.model.model.norm.forward(x, residual)[0]
@@ -382,7 +395,8 @@ class SelectiveRecomputeExecutor:
         return plans, lengths
 
     @torch.inference_mode()
-    def forward_batch(self, batch, plans, *, capture_kv: bool = False) -> ExecutionResult:
+    def forward_batch(self, batch, plans, *, capture_kv: bool = False,
+                      layer_loader=None) -> ExecutionResult:
         """Execute a genuine ragged whole-Prompt batch with independent selections.
 
         QKV/projection/MLP invocations span the combined token rows once per
@@ -425,10 +439,16 @@ class SelectiveRecomputeExecutor:
                 x = self.model.model.embed_tokens.forward(dense.input_ids)
                 residual = None
                 for layer_id in range(check_layer):
+                    if layer_loader is not None:
+                        layer_loader.before_layer(layer_id)
                     x, residual = self.model.model.layers.op_list[layer_id].forward(x, residual)
+                    if layer_loader is not None:
+                        layer_loader.after_layer(layer_id)
                 if profile:
                     profile.stop("early_layers")
                     profile.start("check_qkv")
+                if layer_loader is not None:
+                    layer_loader.before_layer(check_layer)
                 layer = self.model.model.layers.op_list[check_layer]
                 x, residual = layer.input_layernorm.forward(x, residual)
                 attention, op = layer.self_attn, layer.self_attn.attn
@@ -480,8 +500,14 @@ class SelectiveRecomputeExecutor:
                 x = attention.o_proj.forward(o.reshape(len(selected), op.qo_attn_dim))
                 x, residual = layer.post_attention_layernorm.forward(x, residual)
                 x = layer.mlp.forward(x)
+                if layer_loader is not None:
+                    layer_loader.after_layer(check_layer)
                 for layer_id in range(check_layer + 1, self.config.num_layers):
+                    if layer_loader is not None:
+                        layer_loader.before_layer(layer_id)
                     x, residual = self.model.model.layers.op_list[layer_id].forward(x, residual)
+                    if layer_loader is not None:
+                        layer_loader.after_layer(layer_id)
                 x = self.model.model.norm.forward(x, residual)[0]
                 logits = self.model.lm_head.forward(x)
             if profile:

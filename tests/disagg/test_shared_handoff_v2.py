@@ -1,6 +1,7 @@
 """Directory provenance binding rejects downgrade before taking reader refs."""
 
 from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 from test_shared_fragment_directory import (
@@ -67,3 +68,48 @@ def test_capabilities_are_default_off_and_rpc_is_strict():
     with pytest.raises(ValueError):
         d.handoff_rpc("d", {"op": "handoff_claim_v2", "seq": 2,
                            "descriptor": descriptor.to_object(), "cache_policy": "EXACT"})
+
+
+@pytest.mark.parametrize("tail", [0, 5])
+@pytest.mark.parametrize("commit", [False, True])
+def test_private_accurate_reference_never_reuses_or_publishes_history(tail, commit):
+    d = directory()
+    source_pages, _ = registered(d)
+    history = set(d.entries)
+    target = SOURCE + tuple(range(900, 900 + tail))
+    plan = d.handoff_rpc("p", {"op": "handoff_begin_private", "seq": 1,
+        "transfer_id": str(uuid4()), "tokens": list(target), "preferred_numa_id": 0})
+    token = plan["handoff_pin_token"]
+    record = d.handoffs[token]
+    assert plan["write_indices"] == list(range(16))
+    assert record.page_kinds == ("REQUEST_TEMP",) * 16
+    assert record.cache_policy == "REQUEST_ONLY" and record.prompt_ids == target
+    assert {entry.page for entry in record.pages}.isdisjoint(source_pages)
+    assert set(d.entries) == history
+    assert d.health()["fragment_source_reserved_pages"] == 0
+    assert d.health()["temporary_pages"] == 16 + bool(tail)
+    if commit:
+        d.commit_and_pin(token, "p")
+        d.adopt_handoff(token, "proxy")
+        descriptor = handoff_descriptor(d, plan)
+        assert d.claim_handoff_v2(token, "d", descriptor)
+        d.release_handoff(token, "proxy")
+        assert d.health()["temporary_pages"] == 16 + bool(tail)
+        d.read_handoff_done(token, "d")
+    else:
+        d.release_handoff(token, "p")
+    assert set(d.entries) == history
+    assert d.health()["temporary_pages"] == d.health()["handoff_reserved_pages"] == 0
+    assert d.health()["staged_pages"] == d.health()["readers"] == 0
+    assert not d.handoffs
+
+
+def test_private_accurate_reference_requires_capabilities_and_strict_rpc():
+    with pytest.raises(ValueError, match="v2"):
+        directory(enabled=False).begin_private_handoff(str(uuid4()), SOURCE, 0, "p")
+    d = directory()
+    with pytest.raises(ValueError, match="fields"):
+        d.handoff_rpc("p", {"op": "handoff_begin_private", "seq": 1,
+            "transfer_id": str(uuid4()), "tokens": list(SOURCE), "preferred_numa_id": 0,
+            "reuse_prefix": True})
+    assert not d.handoffs

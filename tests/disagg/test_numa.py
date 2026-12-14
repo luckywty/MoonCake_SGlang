@@ -83,6 +83,13 @@ def test_residency_requires_all_pages_on_requested_node(tmp_path):
     assert numa.verify_memory_residency(0x1000, 2 * mmap.PAGESIZE, 3, numa_maps=path) == {3: 2}
 
 
+def test_residency_waits_for_complete_snapshot_without_accepting_partial_pages(monkeypatch):
+    snapshots = iter(["1000 bind:3 N3=1\n", "1000 bind:3 N3=2\n"])
+    path = SimpleNamespace(read_text=lambda: next(snapshots))
+    monkeypatch.setattr(numa.time, "sleep", lambda _: None)
+    assert numa.verify_memory_residency(0x1000, 2 * mmap.PAGESIZE, 3, numa_maps=path) == {3: 2}
+
+
 @pytest.mark.parametrize("entry", ["", "2000 N3=2", "1000 N4=2", "1000 N3=1", "1000 N3=1 N4=1"])
 def test_residency_rejects_missing_partial_or_remote_pages(tmp_path, entry):
     path = tmp_path / "numa_maps"

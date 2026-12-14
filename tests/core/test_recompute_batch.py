@@ -159,6 +159,46 @@ def test_r1_matches_complete_exact_prefill_for_each_request(fixture):
             torch.testing.assert_close(got.value, want.value, rtol=1e-10, atol=1e-10)
 
 
+@pytest.mark.parametrize("check_layer", [1, 2, 3])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("ratio", [.15, 1.0])
+def test_loading_each_layer_on_demand_matches_preloaded_kv(fixture, check_layer, batched, ratio):
+    f = fixture
+    policy = tuple(replace(p, check_layer=check_layer) for p in plans(f, (ratio, ratio)))
+    batch, plan = (f.batch, policy) if batched else (single_batch(f, 0), policy[0])
+    forward = f.executor.forward_batch if batched else f.executor.forward
+    restore(f)
+    expected = forward(batch, plan, capture_kv=True)
+    for tensor in f.ctx.kv_cache.keys + f.ctx.kv_cache.values:
+        tensor.fill_(float("nan"))
+    order = []
+
+    class Loader:
+        def before_layer(self, layer_id):
+            order.append(("before", layer_id))
+            if layer_id < check_layer:
+                return
+            for row, req in enumerate(batch.reqs):
+                slots = f.ctx.page_table[req.table_idx, :req.device_len].long()
+                kv = f.material[row][layer_id]
+                f.ctx.kv_cache.keys[layer_id].view(-1, 2, 4)[slots] = kv.key
+                f.ctx.kv_cache.values[layer_id].view(-1, 2, 4)[slots] = kv.value
+
+        def after_layer(self, layer_id):
+            order.append(("after", layer_id))
+
+    result = forward(batch, plan, capture_kv=True, layer_loader=Loader())
+    torch.testing.assert_close(result.logits, expected.logits, rtol=0, atol=0)
+    assert torch.equal(result.selected_positions, expected.selected_positions)
+    actual_kv = result.layer_kv if batched else (result.layer_kv,)
+    expected_kv = expected.layer_kv if batched else (expected.layer_kv,)
+    for actual, want in zip(actual_kv, expected_kv, strict=True):
+        for a, b in zip(actual, want, strict=True):
+            torch.testing.assert_close(a.key, b.key, rtol=0, atol=0)
+            torch.testing.assert_close(a.value, b.value, rtol=0, atol=0)
+    assert order == [(stage, layer) for layer in range(4) for stage in ("before", "after")]
+
+
 def test_changing_other_request_cannot_change_first_requests_output(fixture):
     f = fixture
     restore(f)

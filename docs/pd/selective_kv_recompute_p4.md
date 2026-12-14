@@ -33,6 +33,26 @@ packed bytes 时依赖未验证的段尾 padding/indptr 规则。P1/P3 单请求
 的源额度释放。ready 队列中取消只移除对应请求；共享前向失败则在统一完成屏障后清理所有成员。
 REQUEST_ONLY 的 v2 交接、D 私有安装、Radix/历史发布隔离保持 P3 契约。
 
+## 逐层 KV 加载流水线
+
+2026-12-12 起，启用选择性重算的 CUDA Prefill 使用计算流和独立的 restore_stream。
+计算当前层时，传输流加载下一层素材 KV，并完成 scatter 和 K 的位置修正。每层分别记录
+ready 事件，计算流在进入该层前等待对应事件。单请求与多请求组批共用这条路径。
+
+检查层之前的层会完整计算并写入当前请求的 KV，流水线从检查层开始加载素材。检查层加载
+旧 K 后才能评分，后续层加载完整命中区间后再写入选中位置的重算结果。位移素材的位置修正
+按请求、按层合并执行，输入保持各片段的原位置和目标位置。
+
+每批借用现有的一个读 staging 槽，传输流按顺序复用该槽。请求结束时释放私有 GPU KV，
+源素材 grant 在最后一次已提交传输完成后释放。部分提交失败与取消也通过传输事件排空，
+事件完成状态未知时继续持有资源。已有 CPU 参考适配器使用全量恢复路径。
+
+诊断的 metrics 增加 kv_pipeline_enabled、kv_loaded_layers、kv_prefetch_depth。
+pipeline_restore_span_ms 表示第一次预取到观察到最终传输完成的墙钟跨度，包含重叠计算。
+启用 --pd-recompute-profile 后另外记录 gpu_pipeline_load_ms、gpu_pipeline_relocation_ms
+和 gpu_pipeline_overlap_ms。overlap 是加载及位置修正与逐层计算的 CUDA 流事件区间交集，
+其中可能包含主机提交间隙。批内请求共享这些观察值，统计时按批去重。
+
 ## 参数与工作区
 
 保留显式 `--pd-enable-selective-recompute`。新增：

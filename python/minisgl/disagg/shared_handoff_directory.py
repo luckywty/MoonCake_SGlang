@@ -37,6 +37,7 @@ class HandoffLease:
 class HandoffDirectoryMixin:
     HANDOFF_OPS = {
         "handoff_begin",
+        "handoff_begin_private",
         "commit_and_pin",
         "handoff_adopt",
         "handoff_claim",
@@ -61,7 +62,18 @@ class HandoffDirectoryMixin:
             raise RuntimeError("handoff refcount underflow")
         self._eligible(entry)
 
-    def begin_handoff(self, transfer_id, hashes, tail_tokens, numa_id, owner):
+    def begin_private_handoff(self, transfer_id, tokens, numa_id, owner):
+        """Reserve fresh, unindexed KV for a full accurate reference forward."""
+        if not self.fragment_config.enabled:
+            raise ValueError("private accurate handoff requires v2 capabilities")
+        self._fragment_owner(owner)
+        ids = self._fragment_tokens(tokens)
+        domain = self._fragment_domain(self.domain_id)
+        return self.begin_handoff(transfer_id, self._fragment_hashes(ids, domain),
+            len(ids) % self.pool.manifest.page_size, numa_id, owner, private_tokens=ids)
+
+    def begin_handoff(self, transfer_id, hashes, tail_tokens, numa_id, owner, *,
+                      private_tokens=()):
         from .shared_dram_directory import _digest
 
         check_transfer_id(transfer_id)
@@ -87,7 +99,8 @@ class HandoffDirectoryMixin:
                     self._fragment_wait_end(owner, transfer_id)
                 return {"status": "busy"}
             self._fragment_wait_end(owner, transfer_id)
-            existing = [self.entries.get(key) for key in keys]
+            private = bool(private_tokens)
+            existing = [None for _ in keys] if private else [self.entries.get(key) for key in keys]
             if any(e is not None and e.state != READY for e in existing):
                 return {"status": "busy"}
             pinned, grants, pages, tail = [], [], [], None
@@ -98,13 +111,20 @@ class HandoffDirectoryMixin:
                         self._touch(entry)
                         self._handoff_ref(entry, 1)
                         pinned.append(entry)
-                for key, entry in zip(keys, existing, strict=True):
+                for index, (key, entry) in enumerate(zip(keys, existing, strict=True)):
                     if entry is None:
-                        result = self.allocate_write(key, numa_id, owner)
-                        if result["status"] != "allocated":
-                            return {"status": "busy"}
-                        page = SharedPage.from_object(result["page"])
-                        entry = self.slots[page.numa_id, page.slot_id]
+                        if private:
+                            key = hashlib.sha256(f"temporary-accurate:{transfer_id}:{index}".encode()).hexdigest()
+                            entry = self._allocate_entry(key, numa_id, owner, temporary=True)
+                            if entry is None:
+                                return {"status": "busy"}
+                            self.temporary_pages += 1
+                        else:
+                            result = self.allocate_write(key, numa_id, owner)
+                            if result["status"] != "allocated":
+                                return {"status": "busy"}
+                            page = SharedPage.from_object(result["page"])
+                            entry = self.slots[page.numa_id, page.slot_id]
                         grants.append(entry)
                     pages.append(entry)
                 if tail_tokens:
@@ -118,7 +138,10 @@ class HandoffDirectoryMixin:
                 token = uuid4().hex
                 record = HandoffLease(
                     transfer_id, owner, tuple(pages), tuple(grants), tail, tail_tokens,
-                    page_kinds=("EXACT_HISTORY",) * len(pages),
+                    cache_policy="REQUEST_ONLY" if private else "EXACT",
+                    page_kinds=("REQUEST_TEMP" if private else "EXACT_HISTORY",) * len(pages),
+                    recompute_policy_version=1 if private else 0,
+                    prompt_ids=tuple(private_tokens),
                 )
                 self.handoffs[token] = record
                 self.handoff_ids[transfer_id] = token
@@ -130,6 +153,8 @@ class HandoffDirectoryMixin:
                     "write_indices": [i for i, e in enumerate(existing) if e is None],
                     "tail": tail.page.to_object() if tail else None,
                 }
+                if private:
+                    result["page_kinds"] = list(record.page_kinds)
                 pinned = grants = []  # Ownership moves to the record only on success.
                 return result
             finally:
@@ -322,6 +347,11 @@ class HandoffDirectoryMixin:
                 msg["preferred_numa_id"],
                 owner,
             )
+        if op == "handoff_begin_private":
+            if set(msg) != {"op", "seq", "transfer_id", "tokens", "preferred_numa_id"}:
+                raise ValueError("invalid private accurate handoff fields")
+            return self.begin_private_handoff(msg["transfer_id"], msg["tokens"],
+                                              msg["preferred_numa_id"], owner)
         token = msg["handoff_pin_token"]
         if not isinstance(token, str) or len(token) != 32:
             raise ValueError("invalid handoff pin token")

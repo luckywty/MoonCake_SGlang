@@ -161,6 +161,40 @@ def test_real_cpu_v1_fallback_reason_survives_optional_envelope(cpu_radix_compar
             assert_idle(p, d, backend, directory)
 
 
+def test_accurate_reference_recomputes_cached_target_without_reusing_or_publishing_kv(cpu_radix_compare):  # noqa: F811
+    expected = accurate_outputs(TARGET)
+    with recompute_cluster() as (p, d, directory, pool, _):
+        complete(p, d, SOURCE)
+        complete(p, d, TARGET)
+        snapshots = source_snapshot(p, pool, directory)
+        history = set(directory.entries)
+        hits = d.stats["decode_cache_hit_requests"]
+        forwards = []
+        original = p.s.engine.forward_batch
+
+        def observe(batch, args):
+            forwards.extend((req.cached_len, req.device_len, req.cache_policy) for req in batch.reqs)
+            return original(batch, args)
+
+        p.s.engine.forward_batch = observe
+        with http_frontend(p, d) as (backend, url):
+            result = asyncio.run(run_system.measure(url, CASE, client_args(url),
+                origin=time.perf_counter(), job_id="cold-reference", phase="r1_reference", policy=None))
+            assert result["ok"], (result.get("error_type"), result.get("error"))
+            assert result["token_ids"] == expected
+            assert forwards == [(0, len(TARGET), "REQUEST_ONLY")]
+            assert result["metadata"]["diagnostics"]["metrics"]["accurate_full_prefill_tokens"] == len(TARGET)
+            assert result["metadata"]["requested_policy"] is None
+            payloads = result["metadata"]["copy_payloads"]
+            assert "exact_prefix_restore" not in payloads and "fragment_restore" not in payloads
+            for name in ("prefill_offload", "decode_install"):
+                assert payloads[name]["payload_bytes"] == len(TARGET) * p.s.layout.bytes_per_token
+            assert d.stats["decode_cache_hit_requests"] == hits
+            assert_idle(p, d, backend, directory)
+            assert set(directory.entries) == history
+            assert_source_read_only(pool, snapshots)
+
+
 def test_real_http_forward_error_keeps_failure_and_reclaims_all_request_resources(cpu_radix_compare):  # noqa: F811
     with recompute_cluster() as (p, d, directory, pool, _):
         complete(p, d, SOURCE)

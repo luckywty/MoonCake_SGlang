@@ -261,6 +261,15 @@ def _actual_exact(record):
             and metadata.get("cache_policy") == "EXACT")
 
 
+def _actual_full_reference(record):
+    metadata = record.get("metadata", {})
+    return (record.get("phase") == "r1_reference" and record.get("ratio") is None
+            and metadata.get("requested_policy") is None
+            and _actual_recompute(record)
+            and (metadata.get("diagnostics") or {}).get("metrics", {}).get("accurate_full_prefill_tokens")
+                == record.get("input_tokens"))
+
+
 def summarize_diagnostics(records):
     """Keep instrumented runs separate and count shared batch spans only once.
 
@@ -451,7 +460,7 @@ def _r1_result(records):
         actual_reference = references.get(record.get("reference_request_id"))
         audited_reference = (actual_reference is not None and actual_reference["group"] == "b"
             and actual_reference["ok"] and actual_reference.get("ratio") is None
-            and _actual_exact(actual_reference)
+            and (_actual_exact(actual_reference) or _actual_full_reference(actual_reference))
             and all(actual_reference.get(key) == record.get(key) for key in
                 ("case_id", "prompt_sha256", "input_tokens", "requested_output_tokens"))
             and actual_reference["token_ids"] == reference)

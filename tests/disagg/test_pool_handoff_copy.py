@@ -207,10 +207,12 @@ def test_unknown_completion_never_returns_staging(copies, monkeypatch):
 
 
 @pytest.mark.parametrize("count", [1, 8, 64])
-def test_cuda_2d_dma_arguments_skip_headers_in_both_directions(monkeypatch, count):
+@pytest.mark.parametrize("byte_offset", [None, 16])
+def test_cuda_2d_dma_arguments_skip_headers_in_both_directions(monkeypatch, count, byte_offset):
     pool = memory_pool(64, count + 3)
     pool._registered = [1]
-    stage = torch.arange(count * 64).remainder(251).to(torch.uint8).view(count, 64)
+    width = 64 if byte_offset is None else 16
+    stage = torch.arange(count * width).remainder(251).to(torch.uint8).view(count, width)
     headers = [pool.header(0, s) for s in range(count + 3)]
     calls = []
 
@@ -228,14 +230,23 @@ def test_cuda_2d_dma_arguments_skip_headers_in_both_directions(monkeypatch, coun
         device=NS(type="cuda"),
         data_ptr=stage.data_ptr,
     )
-    pool.copy_pages(0, 1, fake_gpu, write=True, stream=NS(cuda_stream=123))
+    pool.copy_pages(0, 1, fake_gpu, write=True, stream=NS(cuda_stream=123), byte_offset=byte_offset)
     expected = stage.clone()
     stage.zero_()
-    pool.copy_pages(0, 1, fake_gpu, write=False, stream=NS(cuda_stream=123))
+    pool.copy_pages(0, 1, fake_gpu, write=False, stream=NS(cuda_stream=123), byte_offset=byte_offset)
     assert torch.equal(stage, expected)
     assert [pool.header(0, s) for s in range(count + 3)] == headers
     pitch = pool.manifest.stride
-    assert calls == [(pitch, 64, 64, count, 2, 123), (64, pitch, 64, count, 1, 123)]
+    assert calls == [(pitch, width, width, count, 2, 123), (width, pitch, width, count, 1, 123)]
+
+
+@pytest.mark.parametrize("offset", [-1, True, 60])
+def test_layer_region_bounds_rejected_before_payload_mutation(offset):
+    pool = memory_pool(64, 4)
+    before = bytes(pool.regions[0])
+    with pytest.raises(ValueError, match="payload region"):
+        pool.copy_pages(0, 1, torch.ones((2, 16), dtype=torch.uint8), write=True, byte_offset=offset)
+    assert bytes(pool.regions[0]) == before
 
 
 def test_cpu_batch_bounds_are_validated_before_writing():

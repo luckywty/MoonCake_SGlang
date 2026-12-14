@@ -74,14 +74,17 @@ class HTTP:
         self.requests.append(raw)
         ids, count = raw["prompt_token_ids"], raw["max_tokens"]
         policy = raw.get("recompute_policy")
+        full_reference = raw.get("force_full_prefill", False)
         hit = len(available_target_starts([self.source], ids)) * 256
         actual = policy is not None and hit > 0
         metrics = {"matched_tokens": hit, "selected_tokens": len(ids) if policy and policy["ratio"] == 1
             else len(ids) - hit + int(hit * .15), "batch_size": 1, "batch_sequence": len(self.requests)}
+        if full_reference:
+            metrics["accurate_full_prefill_tokens"] = len(ids)
         if self.mismatch and actual:
             metrics["matched_tokens"] -= 256
-        metadata = {"version": 1, "handoff_version": 2 if actual else 1,
-            "cache_policy": "REQUEST_ONLY" if actual else "EXACT", "pd_timings": {},
+        metadata = {"version": 1, "handoff_version": 2 if actual or full_reference else 1,
+            "cache_policy": "REQUEST_ONLY" if actual or full_reference else "EXACT", "pd_timings": {},
             "diagnostics": {"version": 1, "metrics": metrics,
                 **({"fallback_reason": "min_hit_tokens"} if policy and not actual else {})}}
         token = sum(ids) % 100
@@ -148,9 +151,24 @@ def test_r1_reference_last_and_archived_raw_evidence_covers_same_inputs(bundle, 
     report, http = run(bundle, tmp_path / "gate", mode="r1_gate")
     assert report["summary"]["r1_gate"]["status"] == "PASS", report
     assert all(r["recompute_policy"] is None for r in http.requests[-16:])
+    assert all(r.get("force_full_prefill") is True for r in http.requests[-16:])
+    assert all("force_full_prefill" not in r for r in http.requests[:-16])
     runs = read_runs([tmp_path / "gate"], bundle)
     assert len(gate_coverage(runs)) == 16
     assert runs[0]["validity"]["status"] == "VALID"
+
+
+def test_nohit_r1_reference_is_independent_of_cached_target_kv(bundle, tmp_path):
+    report, http = run(bundle, tmp_path / "nohit-gate", mode="r1_gate", cid="n1024-h0")
+    assert report["status"] == "COMPLETE", report
+    assert report["summary"]["r1_gate"]["status"] == "PASS"
+    runs = read_runs([tmp_path / "nohit-gate"], bundle)
+    assert len(gate_coverage(runs)) == 16
+    references = [r for r in runs[0]["rows"] if r["phase"] == "r1_reference"]
+    assert len(references) == 16
+    assert all(r["metadata"]["diagnostics"]["metrics"]["accurate_full_prefill_tokens"] == 1024
+               for r in references)
+    assert all(r["recompute_policy"] is None for r in http.requests[-16:])
 
 
 def test_nohit_is_expected_fallback_with_zero_actual_coverage(bundle, tmp_path):

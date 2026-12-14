@@ -111,7 +111,7 @@ class ServingRecomputeDriver:
         return {"timings": timings, "metrics": metrics}
 
     @torch.inference_mode()
-    def forward_batch(self, batch, plans) -> ForwardOutput:
+    def forward_batch(self, batch, plans, *, layer_loader=None) -> ForwardOutput:
         """Execute one already allocated whole-prompt batch without page allocation.
 
         Every request stays REQUEST_ONLY and advances exactly once. The batch
@@ -135,7 +135,8 @@ class ServingRecomputeDriver:
         output_positions = [req.device_len if req.can_decode else -1 for req in batch.reqs]
         try:
             args = engine.sampler.prepare(batch)
-            result = self.executor.forward_batch(batch, plans)
+            loader_args = {"layer_loader": layer_loader} if layer_loader is not None else {}
+            result = self.executor.forward_batch(batch, plans, **loader_args)
             self.last_profile = getattr(self.executor, "last_profile", None) if self.profile else None
             if result.logits.ndim != 2 or len(result.logits) != count:
                 raise ValueError("batch executor must return one logits row per request")
@@ -161,7 +162,7 @@ class ServingRecomputeDriver:
             raise
 
     @torch.inference_mode()
-    def forward(self, batch, plan) -> ForwardOutput:
+    def forward(self, batch, plan, *, layer_loader=None) -> ForwardOutput:
         """Forward an already allocated h=0 batch and return a fenced first token.
 
         The caller has populated input_ids/positions/out_loc and the Prompt's
@@ -181,7 +182,8 @@ class ServingRecomputeDriver:
         output_position = req.device_len if req.can_decode else -1
         try:
             args = engine.sampler.prepare(batch)
-            result = self.executor.forward(batch, plan)
+            loader_args = {"layer_loader": layer_loader} if layer_loader is not None else {}
+            result = self.executor.forward(batch, plan, **loader_args)
             tokens_gpu = engine.sampler.sample(result.logits[:1], args).to(torch.int32)
             tokens_cpu = tokens_gpu.to("cpu", non_blocking=True)
             self.scheduler.token_pool[req.table_idx, output_position] = tokens_gpu[0]

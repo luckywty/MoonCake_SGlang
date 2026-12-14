@@ -29,11 +29,16 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
 
         descriptor = None
         policy = None
+        private_accurate = False
         if self.is_prefill:
             if message.get("op") == RECOMPUTE_PREFILL_OP:
                 if set(message) != {"op", "request", "policy"}:
                     raise ValueError("invalid selective recompute request")
                 policy = self._check_recompute_request(message["policy"])
+            elif set(message) == {"op", "request"} and message["op"] == "prefill_private_to_shared_pool":
+                if not self.recompute_enabled:
+                    raise ValueError("private accurate Prefill requires v2 capabilities")
+                private_accurate = True
             elif set(message) != {"op", "request"} or message["op"] != "prefill_to_shared_pool":
                 raise ValueError("shared-pool Prefill requires prefill_to_shared_pool")
             request = StartRequest.from_object(message["request"])
@@ -84,6 +89,9 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
         ctx.recompute_policy = policy
         ctx.fragment_grant = ctx.fragment_release = None
         ctx.recompute_diagnostics = {"version": 1}
+        if private_accurate:
+            ctx.cache_policy = "REQUEST_ONLY"
+            ctx.recompute_diagnostics["metrics"] = {"accurate_full_prefill_tokens": len(request.prompt_ids)}
         if descriptor is not None and descriptor.version == 2:
             ctx.cache_policy = descriptor.cache_policy
         self.contexts[session], self.by_uid[ctx.uid] = ctx, ctx
@@ -137,7 +145,7 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
                 "shared handoff metadata ownership is unknown"
             ) from exc
         ctx.pool_future = None
-        if ctx.pool_rpc_op in ("handoff_begin", "recompute_begin") and result["status"] == "allocated":
+        if ctx.pool_rpc_op in ("handoff_begin", "handoff_begin_private", "recompute_begin") and result["status"] == "allocated":
             ctx.pool_plan = result
             ctx.pool_token = result["handoff_pin_token"]
             if ctx.pool_rpc_op == "recompute_begin":
@@ -154,13 +162,17 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
     def _pool_prefill_row(self, ctx):
         s, p = self.s, self.s.layout.page_size
         if ctx.req is None:
-            handle = s.cache_manager.match_req(
-                PendingReq(
-                    ctx.uid,
-                    torch.tensor(ctx.request.prompt_ids, dtype=torch.int32),
-                    SamplingParams(max_tokens=1, ignore_eos=True),
-                )
-            ).cuda_handle
+            if ctx.cache_policy == "EXACT":
+                handle = s.cache_manager.match_req(
+                    PendingReq(
+                        ctx.uid,
+                        torch.tensor(ctx.request.prompt_ids, dtype=torch.int32),
+                        SamplingParams(max_tokens=1, ignore_eos=True),
+                    )
+                ).cuda_handle
+            else:
+                handle = s.cache_manager.prefix_cache.match_prefix(
+                    torch.empty(0, dtype=torch.int32)).cuda_handle
             s.cache_manager.lock(handle)
             h = handle.cached_len
             future = sum(
@@ -188,6 +200,7 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
                     ctx.uid,
                     SamplingParams(max_tokens=1, ignore_eos=True),
                     handle,
+                    cache_policy=ctx.cache_policy,
                 )
                 ctx.allocated = ctx.restore_ready_len = h
             except BaseException:
@@ -265,14 +278,18 @@ class PoolHandoffServiceMixin(RecomputeServiceMixin):
                 return
             prepared = self.dram_controller.prepared(ctx.dram)
             if prepared is not None and now >= ctx.pool_retry_at:
-                self._pool_rpc(
-                    ctx,
-                    "handoff_begin",
-                    transfer_id=ctx.request.transfer_id,
-                    hashes=[h.hex() for h in prepared.digests()],
-                    tail_tokens=len(ctx.request.prompt_ids) % self.s.layout.page_size,
-                    preferred_numa_id=self.numa_id,
-                )
+                if ctx.cache_policy == "REQUEST_ONLY":
+                    self._pool_rpc(ctx, "handoff_begin_private", transfer_id=ctx.request.transfer_id,
+                        tokens=list(ctx.request.prompt_ids), preferred_numa_id=self.numa_id)
+                else:
+                    self._pool_rpc(
+                        ctx,
+                        "handoff_begin",
+                        transfer_id=ctx.request.transfer_id,
+                        hashes=[h.hex() for h in prepared.digests()],
+                        tail_tokens=len(ctx.request.prompt_ids) % self.s.layout.page_size,
+                        preferred_numa_id=self.numa_id,
+                    )
                 ctx.phase = "pool_allocating"
         elif ctx.phase == "pool_allocating":
             result = self._pool_collect(ctx)

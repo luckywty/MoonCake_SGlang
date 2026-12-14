@@ -75,6 +75,7 @@ class PrefillAdder:
         cache_handle: BaseCacheHandle,
         table_idx: int,
         cached_len: int,
+        cache_policy: str = "EXACT",
     ) -> Req:
         remain_len = pending_req.input_len - cached_len
         chunk_size = min(self.token_budget, remain_len)
@@ -94,6 +95,7 @@ class PrefillAdder:
             uid=pending_req.uid,
             cache_handle=cache_handle,
             sampling_params=pending_req.sampling_params,
+            cache_policy=cache_policy,
         )
 
     def try_add_one(self, pending_req: PendingReq) -> Req | None:
@@ -106,7 +108,8 @@ class PrefillAdder:
             if needed + self.reserved_size > self.cache_manager.available_size:
                 return None
             req = self._add_one_req(
-                pending_req, prepared.cache_handle, prepared.table_idx, prepared.cached_len
+                pending_req, prepared.cache_handle, prepared.table_idx, prepared.cached_len,
+                cache_policy=prepared.cache_policy,
             )
             pending_req.prepared_prefix = None
             return req
@@ -117,6 +120,7 @@ class PrefillAdder:
                 cache_handle=chunked_req.cache_handle,
                 table_idx=chunked_req.table_idx,
                 cached_len=chunked_req.cached_len,
+                cache_policy=chunked_req.cache_policy,
             )
 
         if resource := self._try_allocate_one(pending_req):

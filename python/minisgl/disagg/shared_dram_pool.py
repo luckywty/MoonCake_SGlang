@@ -193,25 +193,33 @@ class SharedDramPool(SharedRelayPool):
             raise ValueError("shared history slot generation/state changed before DMA")
         return self.tensor(page.numa_id, page.slot_id, self.manifest.page_bytes)
 
-    def copy_pages(self, node, slot, stage, *, write, stream=None):
+    def copy_pages(self, node, slot, stage, *, write, stream=None, byte_offset=None):
         """Copy adjacent full payloads in one operation, preserving slot headers.
 
         GPU staging is contiguous; SHM rows have a 256-byte header/padding gap.
         CUDA uses registered SHM and cudaMemcpy2DAsync on the caller's stream.
         The CPU implementation exercises exactly the same strided payload view.
         Ownership and generation checks belong to the task holding the grants.
+        An explicit byte_offset copies one contiguous region of every payload,
+        allowing a layer to be restored independently of the other layers.
         """
         import torch
 
-        width = self.manifest.page_bytes
         if (
             stage.dtype != torch.uint8
             or stage.ndim != 2
             or not stage.is_contiguous()
-            or stage.shape[1] != width
             or stage.shape[0] < 1
         ):
             raise ValueError("invalid contiguous full-page staging batch")
+        width = stage.shape[1]
+        if byte_offset is None:
+            if width != self.manifest.page_bytes:
+                raise ValueError("invalid contiguous full-page staging batch")
+            byte_offset = 0
+        if (type(byte_offset) is not int or byte_offset < 0 or width < 1
+                or byte_offset + width > self.manifest.page_bytes):
+            raise ValueError("invalid shared-pool payload region")
         count = stage.shape[0]
         offset = self.offset(node, slot)
         self.offset(node, slot + count - 1)  # Validate the entire physical run.
@@ -220,7 +228,7 @@ class SharedDramPool(SharedRelayPool):
             self.regions[node],
             dtype=torch.uint8,
             count=(count - 1) * pitch + width,
-            offset=offset + ALIGNMENT,
+            offset=offset + ALIGNMENT + byte_offset,
         ).as_strided((count, width), (pitch, 1))
         if stage.device.type == "cuda":
             if stream is None or not self._registered:

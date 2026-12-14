@@ -206,6 +206,8 @@ async def measure(url, case, args, *, origin, job_id, phase, policy, planned=Non
                "request_id": record["request_id"]}
     if args.group == "b":
         payload["recompute_policy"] = policy
+        if phase == "r1_reference":
+            payload["force_full_prefill"] = True
 
     async def collect():
         done = False
@@ -260,6 +262,12 @@ async def measure(url, case, args, *, origin, job_id, phase, policy, planned=Non
                 raise ValueError("incomplete stream or incorrect output length")
             if args.group == "b" and not record["metadata"]:
                 raise ValueError("B returned no actual handoff metadata")
+            if args.group == "b" and phase == "r1_reference":
+                meta = record["metadata"]
+                if (meta.get("handoff_version") != 2 or meta.get("cache_policy") != "REQUEST_ONLY"
+                        or (meta.get("diagnostics") or {}).get("metrics", {}).get("accurate_full_prefill_tokens")
+                            != record["input_tokens"]):
+                    raise ValueError("accurate r=1 reference did not confirm full private Prefill")
     try:
         await asyncio.wait_for(collect(), args.timeout)
         record["ok"] = True

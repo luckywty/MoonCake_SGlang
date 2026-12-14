@@ -222,6 +222,25 @@ class MHAKVCache(BaseKVCachePool):
         self._kv_buffer.flatten(2, 3).index_copy_(2, indices.flatten(), packed)
 
     @torch.inference_mode()
+    def import_layer_pages_from(
+        self, source: torch.Tensor, indices: torch.Tensor, layer_id: int
+    ) -> None:
+        """Scatter [page,K/V,token,head,dim] into one layer on the transfer stream."""
+        if not 0 <= layer_id < self.num_layers:
+            raise ValueError("invalid import layer")
+        batch, page = indices.shape
+        heads, dim = self._storage_shape[1:]
+        expected = batch * 2 * page * heads * dim * self.dtype.itemsize
+        if (page != self.page_size or source.device != self.device
+                or source.dtype != torch.uint8 or not source.is_contiguous()
+                or source.numel() != expected or indices.device != self.device
+                or indices.dtype != torch.int64):
+            raise ValueError("invalid single-layer page staging")
+        packed = source.view(self.dtype).view(batch, 2, page, heads, dim)
+        packed = packed.permute(1, 0, 2, 3, 4).reshape(2, batch * page, heads, dim)
+        self._kv_buffer[:, layer_id].flatten(1, 2).index_copy_(1, indices.flatten(), packed)
+
+    @torch.inference_mode()
     def export_page_into(self, destination: torch.Tensor, indices: torch.Tensor) -> None:
         """Trusted scheduler-owned slots -> preallocated [layer,K/V,token,head,dim]."""
         heads, dim = self._storage_shape[1:]
